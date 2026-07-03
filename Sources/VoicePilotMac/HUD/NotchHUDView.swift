@@ -8,164 +8,168 @@ struct NotchHUDView: View {
     private var expanded: Bool { HUDVisualStyle.isExpanded(model) }
 
     var body: some View {
-        HStack(alignment: .center, spacing: layout.segmentSpacing) {
-            NotchLeftSegment(model: model, accent: accent, expanded: expanded)
-                .frame(width: layout.leftWidth, height: layout.height)
+        ZStack(alignment: .topLeading) {
+            Color.clear
 
-            NotchCenterGapView(width: layout.centerGap, accent: accent)
-                .frame(width: layout.centerGap, height: layout.height)
+            NotchSideView(side: .left, accent: accent)
+                .frame(width: layout.leftPodFrame.width, height: layout.leftPodFrame.height)
+                .position(x: layout.leftPodFrame.midX, y: layout.leftPodFrame.midY)
 
-            NotchRightSegment(model: model, accent: accent, expanded: expanded)
-                .frame(width: layout.rightWidth, height: layout.height)
-        }
-        .frame(width: layout.totalWidth, height: layout.height)
-        .animation(.spring(response: 0.36, dampingFraction: 0.84), value: model)
-    }
-}
+            NotchMarkerView()
+                .frame(width: layout.notchFrame.width, height: layout.notchFrame.height)
+                .position(x: layout.notchFrame.midX, y: layout.notchFrame.midY)
 
-private struct NotchLeftSegment: View {
-    let model: HUDViewModel
-    let accent: Color
-    let expanded: Bool
+            NotchSideView(side: .right, accent: accent)
+                .frame(width: layout.rightPodFrame.width, height: layout.rightPodFrame.height)
+                .position(x: layout.rightPodFrame.midX, y: layout.rightPodFrame.midY)
 
-    var body: some View {
-        HStack(spacing: 10) {
-            HUDWaveformView(state: model.state, accent: accent)
-
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 8) {
-                    Text(shortTitle)
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                    HUDStatusDot(accent: accent, active: isActive)
-                }
-
-                Text(subtitle)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.62))
-                    .lineLimit(1)
+            if NotchHUDTuning.showNotchFrames {
+                NotchDebugFrames(layout: layout)
             }
-
-            Spacer(minLength: 0)
         }
-        .padding(.horizontal, 13)
-        .background(HUDGlassBackground(cornerRadius: HUDVisualStyle.segmentCornerRadius, accent: accent, intensity: isActive ? 1.1 : 0.72))
-    }
-
-    private var shortTitle: String {
-        switch model.state {
-        case .idle: "Ready"
-        case .permissionNeeded: "Permission"
-        case .success: "Complete"
-        default: model.state.title
-        }
-    }
-
-    private var subtitle: String {
-        switch model.state {
-        case .listening: "Say a command"
-        case .processing: "Working locally"
-        case .success: "Confirmed"
-        case .error: "Review needed"
-        case .permissionNeeded, .warning: "Needs setup"
-        case .stopped: "Paused"
-        case .speaking: "Voice activity"
-        case .idle: "VoicePilot Mac"
-        }
-    }
-
-    private var isActive: Bool {
-        model.state == .listening || model.state == .processing || model.state == .speaking
+        .frame(width: layout.windowFrame.width, height: layout.windowFrame.height)
+        .background(Color.clear)
+        .animation(.spring(response: 0.34, dampingFraction: 0.86), value: layout)
     }
 }
 
-private struct NotchCenterGapView: View {
-    let width: CGFloat
+private enum NotchSide {
+    case left
+    case right
+}
+
+private struct NotchSideView: View {
+    let side: NotchSide
     let accent: Color
 
     var body: some View {
         ZStack {
-            Capsule()
-                .fill(
-                    LinearGradient(
-                        colors: [
-                            accent.opacity(0.10),
-                            Color.clear,
-                            accent.opacity(0.10)
-                        ],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
+            UnevenCornerShape(radii: cornerRadii)
+                .fill(Color.black.opacity(0.96))
+                .overlay(
+                    UnevenCornerShape(radii: cornerRadii)
+                        .stroke(Color.yellow.opacity(borderOpacity), lineWidth: borderWidth)
                 )
-                .frame(height: 2)
-                .padding(.horizontal, 8)
-                .opacity(width > 90 ? 0.8 : 0.45)
+
+            if side == .right {
+                HStack(spacing: 5) {
+                    ForEach(0..<3, id: \.self) { index in
+                        Circle()
+                            .fill(accent.opacity(index == 2 ? 0.48 : 0.9))
+                            .frame(width: 4.5, height: 4.5)
+                    }
+                }
+            }
         }
+    }
+
+    private var borderWidth: CGFloat {
+        side == .left ? NotchHUDTuning.leftSideBorderWidth : NotchHUDTuning.rightSideBorderWidth
+    }
+
+    private var borderOpacity: Double {
+        side == .left ? NotchHUDTuning.leftSideBorderOpacity : NotchHUDTuning.rightSideBorderOpacity
+    }
+
+    private var cornerRadii: CornerRadii {
+        if side == .left {
+            return CornerRadii(
+                topLeft: NotchHUDTuning.leftSideTopLeftRadius,
+                topRight: NotchHUDTuning.leftSideTopRightRadius,
+                bottomRight: NotchHUDTuning.leftSideBottomRightRadius,
+                bottomLeft: NotchHUDTuning.leftSideBottomLeftRadius
+            )
+        }
+        return CornerRadii(
+            topLeft: NotchHUDTuning.rightSideTopLeftRadius,
+            topRight: NotchHUDTuning.rightSideTopRightRadius,
+            bottomRight: NotchHUDTuning.rightSideBottomRightRadius,
+            bottomLeft: NotchHUDTuning.rightSideBottomLeftRadius
+        )
     }
 }
 
-private struct NotchRightSegment: View {
-    let model: HUDViewModel
-    let accent: Color
-    let expanded: Bool
+private struct CornerRadii: Equatable {
+    let topLeft: CGFloat
+    let topRight: CGFloat
+    let bottomRight: CGFloat
+    let bottomLeft: CGFloat
+}
+
+private struct UnevenCornerShape: Shape {
+    let radii: CornerRadii
+
+    func path(in rect: CGRect) -> Path {
+        let topLeft = min(radii.topLeft, min(rect.width, rect.height) / 2)
+        let topRight = min(radii.topRight, min(rect.width, rect.height) / 2)
+        let bottomRight = min(radii.bottomRight, min(rect.width, rect.height) / 2)
+        let bottomLeft = min(radii.bottomLeft, min(rect.width, rect.height) / 2)
+
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX + topLeft, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX - topRight, y: rect.minY))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX, y: rect.minY + topRight),
+            control: CGPoint(x: rect.maxX, y: rect.minY)
+        )
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - bottomRight))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.maxX - bottomRight, y: rect.maxY),
+            control: CGPoint(x: rect.maxX, y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: rect.minX + bottomLeft, y: rect.maxY))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.minX, y: rect.maxY - bottomLeft),
+            control: CGPoint(x: rect.minX, y: rect.maxY)
+        )
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + topLeft))
+        path.addQuadCurve(
+            to: CGPoint(x: rect.minX + topLeft, y: rect.minY),
+            control: CGPoint(x: rect.minX, y: rect.minY)
+        )
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct NotchMarkerView: View {
+    var body: some View {
+        RoundedRectangle(cornerRadius: 9, style: .continuous)
+            .fill(Color.yellow.opacity(0.92))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(Color.black.opacity(0.35), lineWidth: 1)
+            )
+            // .shadow(color: Color.yellow.opacity(0.3), radius: 5, x: 0, y: 0)
+    }
+}
+
+private struct NotchDebugFrames: View {
+    let layout: NotchHUDLayout
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 8) {
-                PremiumStatusPill(title: statusLabel, accent: accent)
-                Spacer(minLength: 0)
-            }
-
-            Text(primaryLine)
-                .font(.system(size: expanded ? 13 : 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.92))
-                .lineLimit(1)
-                .minimumScaleFactor(0.78)
-
-            if expanded {
-                Text(secondaryLine)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.58))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.78)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+        ZStack(alignment: .topLeading) {
+            debugRect(layout.notchFrame, color: .red)
+            debugRect(layout.leftPodFrame, color: .green)
+            debugRect(layout.rightPodFrame, color: .green)
+            if NotchHUDTuning.showScreenMetrics {
+                Text(
+                    "notch \(Int(layout.notchWidth))x\(Int(layout.notchHeight)) \(layout.measurementSummary)"
+                )
+                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                .foregroundStyle(.white)
+                .padding(4)
+                .background(Color.black.opacity(0.7), in: RoundedRectangle(cornerRadius: 4))
+                .position(x: layout.screenFrame.width / 2, y: layout.podHeight - 10)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, expanded ? 10 : 8)
-        .background(HUDGlassBackground(cornerRadius: HUDVisualStyle.segmentCornerRadius, accent: accent, intensity: expanded ? 1 : 0.76))
     }
 
-    private var statusLabel: String {
-        switch model.state {
-        case .listening: "Live"
-        case .processing: "Processing"
-        case .success: "Done"
-        case .error: "Error"
-        case .permissionNeeded: "Permission"
-        case .warning: "Warning"
-        case .speaking: "Input"
-        case .stopped: "Stopped"
-        case .idle: "Ready"
-        }
-    }
-
-    private var primaryLine: String {
-        if !model.transcript.isEmpty {
-            return model.transcript
-        }
-        if !model.lastResult.isEmpty {
-            return model.lastResult
-        }
-        return "Say a command"
-    }
-
-    private var secondaryLine: String {
-        if !model.parsedCommand.isEmpty {
-            return "Intent: \(model.parsedCommand)"
-        }
-        return model.state == .idle ? "Local rule-based control" : model.state.title
+    private func debugRect(_ rect: CGRect, color: Color) -> some View {
+        Rectangle()
+            .stroke(color.opacity(0.85), lineWidth: 1)
+            .frame(width: rect.width, height: rect.height)
+            .position(x: rect.midX, y: rect.midY)
     }
 }
 
@@ -181,7 +185,9 @@ private struct HUDWaveformView: View {
                     .fill(accent)
                     .frame(width: 4, height: height(for: index))
                     .shadow(color: accent.opacity(0.46), radius: 5)
-                    .animation(.easeInOut(duration: 0.58).repeatForever(autoreverses: true).delay(Double(index) * 0.05), value: phase)
+                    .animation(
+                        .easeInOut(duration: 0.58).repeatForever(autoreverses: true).delay(
+                            Double(index) * 0.05), value: phase)
             }
         }
         .frame(width: 36, height: 36)
@@ -189,7 +195,8 @@ private struct HUDWaveformView: View {
             Circle()
                 .fill(Color.white.opacity(0.08))
                 .overlay(Circle().stroke(Color.white.opacity(0.12), lineWidth: 1))
-                .shadow(color: accent.opacity(isAnimated ? 0.34 : 0.16), radius: isAnimated ? 12 : 7)
+                .shadow(
+                    color: accent.opacity(isAnimated ? 0.34 : 0.16), radius: isAnimated ? 12 : 7)
         )
         .onAppear { phase = true }
     }

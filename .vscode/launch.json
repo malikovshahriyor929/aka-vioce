@@ -1,0 +1,24 @@
+{
+    "configurations": [
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:aka}",
+            "name": "Debug VoicePilotMac",
+            "target": "VoicePilotMac",
+            "configuration": "debug",
+            "preLaunchTask": "swift: Build Debug VoicePilotMac"
+        },
+        {
+            "type": "swift",
+            "request": "launch",
+            "args": [],
+            "cwd": "${workspaceFolder:aka}",
+            "name": "Release VoicePilotMac",
+            "target": "VoicePilotMac",
+            "configuration": "release",
+            "preLaunchTask": "swift: Build Release VoicePilotMac"
+        }
+    ]
+}
