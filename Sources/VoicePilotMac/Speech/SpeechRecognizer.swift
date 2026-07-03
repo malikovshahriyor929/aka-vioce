@@ -1,0 +1,231 @@
+import Foundation
+import AVFoundation
+import Speech
+import Combine
+
+@MainActor
+final class SpeechRecognizer: ObservableObject {
+    @Published private(set) var state: SpeechState = .idle
+    @Published private(set) var partialTranscript = ""
+    @Published private(set) var finalTranscript = ""
+    @Published private(set) var lastError = ""
+    @Published private(set) var lastAudioEngineError = ""
+    @Published private(set) var lastRecognizerAvailability = "Unknown"
+    @Published private(set) var lastStartListeningTimestamp: Date?
+    @Published private(set) var lastStopListeningTimestamp: Date?
+    @Published private(set) var isAudioEngineRunning = false
+    @Published private(set) var recognitionTaskActive = false
+    @Published private(set) var selectedLocaleIdentifier = "Unknown"
+    @Published private(set) var recognizerAvailable = false
+    @Published private(set) var lastStopReason = "Never started"
+
+    var onFinalTranscript: ((String) -> Void)?
+
+    private var recognizer: SFSpeechRecognizer?
+    private var audioEngine: AVAudioEngine?
+    private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var recognitionTask: SFSpeechRecognitionTask?
+    private var isStoppingIntentionally = false
+
+    init(locale: Locale = Locale(identifier: "en_US")) {
+        let selected = Self.makeRecognizer(preferredLocale: locale)
+        recognizer = selected.recognizer
+        selectedLocaleIdentifier = selected.localeIdentifier
+        recognizerAvailable = selected.recognizer?.isAvailable ?? false
+        lastRecognizerAvailability = recognizerAvailable ? "Available" : "Unavailable"
+    }
+
+    @discardableResult
+    func start() async -> Bool {
+        log("Start Listening requested")
+        guard !state.isListening, audioEngine == nil, recognitionTask == nil else {
+            log("Start ignored because recognizer is already active")
+            return state.isListening
+        }
+        isStoppingIntentionally = false
+        lastError = ""
+        lastAudioEngineError = ""
+        lastStopReason = ""
+        lastStartListeningTimestamp = Date()
+        state = .requestingPermission
+
+        log("Permission states at start - Speech auth: \(SFSpeechRecognizer.authorizationStatus().rawValue), Mic auth: \(AVCaptureDevice.authorizationStatus(for: .audio).rawValue)")
+
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+            fail("Speech recognition permission is required. Enable it in System Settings -> Privacy & Security -> Speech Recognition.")
+            return false
+        }
+
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            fail("Microphone permission is required. Enable it in System Settings -> Privacy & Security -> Microphone.")
+            return false
+        }
+
+        if recognizer == nil {
+            let selected = Self.makeRecognizer(preferredLocale: Locale(identifier: "en_US"))
+            recognizer = selected.recognizer
+            selectedLocaleIdentifier = selected.localeIdentifier
+        }
+
+        guard let recognizer else {
+            fail("Speech recognizer is unavailable.")
+            return false
+        }
+
+        recognizerAvailable = recognizer.isAvailable
+        lastRecognizerAvailability = recognizerAvailable ? "Available" : "Unavailable"
+        log("Selected locale: \(selectedLocaleIdentifier)")
+        log("Recognizer availability: \(self.lastRecognizerAvailability)")
+        guard recognizerAvailable else {
+            fail("Speech recognizer unavailable for locale \(selectedLocaleIdentifier)")
+            return false
+        }
+
+        let engine = AVAudioEngine()
+        log("AVAudioEngine created")
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+
+        let inputNode = engine.inputNode
+        log("Input node acquired")
+        let format = inputNode.outputFormat(forBus: 0)
+        log("Input format: \(format)")
+        inputNode.removeTap(onBus: 0)
+        log("Old input tap removed")
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.makeAudioTapHandler(request: request))
+        log("New input tap installed")
+
+        engine.prepare()
+        log("audioEngine.prepare()")
+
+        do {
+            try engine.start()
+            isAudioEngineRunning = engine.isRunning
+            log("audioEngine.start() succeeded. Running: \(engine.isRunning)")
+        } catch {
+            inputNode.removeTap(onBus: 0)
+            lastAudioEngineError = error.localizedDescription
+            log("Audio engine error: \(Self.describe(error))")
+            fail("Audio engine error: \(Self.describe(error))")
+            return false
+        }
+
+        audioEngine = engine
+        recognitionRequest = request
+        partialTranscript = ""
+        finalTranscript = ""
+        state = .listening
+
+        recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            Task { @MainActor in
+                guard let self else { return }
+                self.log("Recognition callback invoked. result: \(result == nil ? "nil" : "present"), error: \(error == nil ? "nil" : "present")")
+                if let result {
+                    let transcript = result.bestTranscription.formattedString
+                    self.log("Transcript received: \(transcript). isFinal: \(result.isFinal)")
+                    self.partialTranscript = transcript
+                    if result.isFinal {
+                        self.log("Final transcript received: \(transcript)")
+                        self.finalTranscript = transcript
+                        self.onFinalTranscript?(transcript)
+                    }
+                }
+
+                if let error {
+                    if self.isStoppingIntentionally {
+                        return
+                    }
+                    let described = Self.describe(error)
+                    VoicePilotLog.speech.error("Speech recognition failed: \(described)")
+                    self.log("Recognition task error: \(described)")
+                    self.fail("Speech error: \(described)")
+                    self.stop(resetToIdle: false)
+                }
+            }
+        }
+        recognitionTaskActive = recognitionTask != nil
+        log("Recognition task created: \(self.recognitionTaskActive)")
+        return state.isListening
+    }
+
+    func stop() {
+        stop(resetToIdle: true)
+    }
+
+    func resetTranscriptBuffer() {
+        partialTranscript = ""
+        finalTranscript = ""
+    }
+
+    private func stop(resetToIdle: Bool) {
+        log("Stop requested. resetToIdle: \(resetToIdle)")
+        isStoppingIntentionally = true
+        lastStopListeningTimestamp = Date()
+        lastStopReason = resetToIdle ? "User requested stop or restart" : "Unexpected stop after error"
+        if state.isListening {
+            state = .stopping
+        }
+        recognitionRequest?.endAudio()
+        audioEngine?.inputNode.removeTap(onBus: 0)
+        audioEngine?.stop()
+        isAudioEngineRunning = audioEngine?.isRunning ?? false
+        recognitionTask?.cancel()
+        recognitionTaskActive = false
+        recognitionTask = nil
+        recognitionRequest = nil
+        audioEngine = nil
+        if resetToIdle, case .stopping = state {
+            state = .idle
+        }
+        log("Stop completed. Reason: \(lastStopReason)")
+    }
+
+    func restart() async {
+        stop()
+        try? await Task.sleep(for: .milliseconds(250))
+        await start()
+    }
+
+    private func fail(_ message: String) {
+        lastError = message
+        state = .failed(message)
+        isAudioEngineRunning = audioEngine?.isRunning ?? false
+        recognitionTaskActive = recognitionTask != nil
+        log(message)
+    }
+
+    private func log(_ message: String) {
+        VoicePilotLog.speech.info("\(message)")
+        SpeechLogStore.shared.append(message)
+    }
+
+    private nonisolated static func makeAudioTapHandler(request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
+        { buffer, _ in
+            request.append(buffer)
+        }
+    }
+
+    private static func describe(_ error: Error) -> String {
+        let nsError = error as NSError
+        return "\(nsError.domain) \(nsError.code) \(nsError.localizedDescription)"
+    }
+
+    private static func makeRecognizer(preferredLocale: Locale) -> (recognizer: SFSpeechRecognizer?, localeIdentifier: String) {
+        let enUS = Locale(identifier: "en_US")
+        if let recognizer = SFSpeechRecognizer(locale: enUS), recognizer.isAvailable {
+            return (recognizer, enUS.identifier)
+        }
+
+        if let recognizer = SFSpeechRecognizer(locale: preferredLocale), recognizer.isAvailable {
+            return (recognizer, preferredLocale.identifier)
+        }
+
+        let current = Locale.current
+        if let recognizer = SFSpeechRecognizer(locale: current) {
+            return (recognizer, current.identifier)
+        }
+
+        let fallback = SFSpeechRecognizer()
+        return (fallback, fallback?.locale.identifier ?? "system-default")
+    }
+}
