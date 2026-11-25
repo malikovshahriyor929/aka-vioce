@@ -10,7 +10,10 @@ struct DangerousActionGuard {
             return .failed("Blocked text that looks sensitive.")
         }
 
-        let dangerousWords = ["delete", "remove", "pay", "payment", "send email", "submit password", "rm -rf"]
+        let dangerousWords = [
+            "delete", "remove", "pay", "payment", "purchase", "buy now", "checkout",
+            "send email", "submit", "confirm order", "rm -rf"
+        ]
         let normalized = StringNormalizer.normalize(intent.displayName)
         if dangerousWords.contains(where: normalized.contains) {
             return .failed("Blocked potentially destructive command.")

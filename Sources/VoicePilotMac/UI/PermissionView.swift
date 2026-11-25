@@ -75,6 +75,16 @@ struct PermissionAssistantView: View {
                 Text("Allow the permissions VoicePilot needs to listen and control your Mac.")
                     .font(.system(size: 13))
                 progressRow
+                if model.permissions.snapshot.microphone != .granted
+                    || model.permissions.snapshot.speech != .granted {
+                    Button {
+                        model.requestListeningPermissions()
+                    } label: {
+                        Label("Enable Listening Permissions", systemImage: "mic.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .padding(.top, 8)
+                }
             }
             .foregroundStyle(.secondary)
 
@@ -104,8 +114,8 @@ struct PermissionAssistantView: View {
                     manualPermissionSection(
                         title: "Accessibility",
                         status: model.permissions.snapshot.accessibility,
-                        why: "Needed for keyboard, mouse, scroll, typing, and future click control.",
-                        note: "macOS requires you to turn this ON manually. Drag the app into the list or use the + button.",
+                        why: "Needed for keyboard, mouse, scroll, typing, and semantic link/button clicking.",
+                        note: "Open System Settings, enable VoicePilot Mac, then return and refresh permissions.",
                         settingsTitle: "Open Accessibility Settings",
                         settingsAction: model.requestAccessibility
                     )
@@ -113,7 +123,7 @@ struct PermissionAssistantView: View {
                         title: "Screen Recording",
                         status: model.permissions.snapshot.screenRecording,
                         why: "Needed later for OCR/screen understanding. Not required for Start Listening.",
-                        note: "macOS requires you to turn this ON manually. Drag the app into the list or use the + button.",
+                        note: "Open System Settings, enable VoicePilot Mac, then return and refresh permissions.",
                         settingsTitle: "Open Screen & System Audio Recording Settings",
                         settingsAction: model.requestScreenRecordingStatusPrompt
                     )
@@ -133,11 +143,11 @@ struct PermissionAssistantView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(model.permissions.isRunningFromStableInstalledPath ? .green : .orange)
                 if !model.permissions.isRunningFromStableInstalledPath {
-                    Text("You are not running the stable installed app. Permissions may not persist. Run Scripts/install_dev_app.sh and open ~/Applications/VoicePilot Mac.app.")
+                    Text("You are not running an installed copy. Move VoicePilot Mac.app into /Applications and reopen it before granting permissions.")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(.orange)
                 }
-                Text("On some macOS versions System Settings may not accept direct drag from the app. If drag does not work, click Reveal in Finder and drag from Finder, or use the + button.")
+                Text("Production builds should live in /Applications and keep the same Developer ID signature across updates so approvals remain stable.")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(.orange)
             }
@@ -209,8 +219,10 @@ struct PermissionAssistantView: View {
             Text(why)
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
-            PermissionAppDragCard()
-                .frame(height: 72)
+            if !model.permissions.isRunningFromStableInstalledPath {
+                PermissionAppDragCard()
+                    .frame(height: 72)
+            }
             Text(note)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(.orange)

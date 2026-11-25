@@ -26,6 +26,7 @@ final class SpeechRecognizer: ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var isStoppingIntentionally = false
+    private var recognitionSessionID: UInt = 0
 
     init(locale: Locale = Locale(identifier: "en_US")) {
         let selected = Self.makeRecognizer(preferredLocale: locale)
@@ -42,6 +43,8 @@ final class SpeechRecognizer: ObservableObject {
             log("Start ignored because recognizer is already active")
             return state.isListening
         }
+        recognitionSessionID &+= 1
+        let sessionID = recognitionSessionID
         isStoppingIntentionally = false
         lastError = ""
         lastAudioEngineError = ""
@@ -85,6 +88,8 @@ final class SpeechRecognizer: ObservableObject {
         log("AVAudioEngine created")
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
+        request.addsPunctuation = false
+        request.contextualStrings = Self.commandVocabulary
 
         let inputNode = engine.inputNode
         log("Input node acquired")
@@ -119,6 +124,10 @@ final class SpeechRecognizer: ObservableObject {
         recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
                 guard let self else { return }
+                guard self.recognitionSessionID == sessionID else {
+                    self.log("Ignored callback from stale recognition session \(sessionID)")
+                    return
+                }
                 self.log("Recognition callback invoked. result: \(result == nil ? "nil" : "present"), error: \(error == nil ? "nil" : "present")")
                 if let result {
                     let transcript = result.bestTranscription.formattedString
@@ -159,6 +168,7 @@ final class SpeechRecognizer: ObservableObject {
 
     private func stop(resetToIdle: Bool) {
         log("Stop requested. resetToIdle: \(resetToIdle)")
+        recognitionSessionID &+= 1
         isStoppingIntentionally = true
         lastStopListeningTimestamp = Date()
         lastStopReason = resetToIdle ? "User requested stop or restart" : "Unexpected stop after error"
@@ -209,6 +219,23 @@ final class SpeechRecognizer: ObservableObject {
         let nsError = error as NSError
         return "\(nsError.domain) \(nsError.code) \(nsError.localizedDescription)"
     }
+
+    // Biases en_US recognition toward the command vocabulary, including app
+    // names and Uzbek command words the recognizer would otherwise mangle.
+    private static let commandVocabulary: [String] = [
+        "Safari", "Google Chrome", "Chrome", "Finder", "Terminal", "Spotify",
+        "Visual Studio Code", "VS Code", "Xcode", "Notes", "TextEdit", "Mail",
+        "Messages", "Calendar", "Reminders", "Calculator", "Music", "Photos",
+        "Preview", "System Settings", "OneDesk",
+        "open", "close", "scroll down", "scroll up", "new tab", "close tab",
+        "copy", "paste", "save", "undo", "type", "search", "click",
+        "play", "pause", "resume", "next", "previous", "stop listening",
+        "full screen", "minimize",
+        "och", "yop", "ochib ber", "pastga", "tepaga", "pastga scroll",
+        "tepaga scroll", "yoz", "qidir", "to'xta", "bekor qil", "saqla",
+        "orqaga qaytar", "sozlamalar", "keyingisi", "ikkinchisi", "birinchisi",
+        "qo'shiq", "musiqa"
+    ]
 
     private static func makeRecognizer(preferredLocale: Locale) -> (recognizer: SFSpeechRecognizer?, localeIdentifier: String) {
         let enUS = Locale(identifier: "en_US")

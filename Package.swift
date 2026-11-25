@@ -20,8 +20,15 @@ let package = Package(
                 .linkedFramework("Speech"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("ApplicationServices"),
-                .linkedFramework("CoreGraphics")
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("Vision")
             ]
+        ),
+        .testTarget(
+            name: "VoicePilotMacTests",
+            dependencies: ["VoicePilotMac"],
+            path: "Tests/VoicePilotMacTests"
         )
     ]
 )

@@ -3,7 +3,7 @@ import CoreGraphics
 
 struct ScreenRecordingPermissionManager {
     func status() -> PermissionStatus {
-        CGPreflightScreenCaptureAccess() ? .granted : .denied
+        CGPreflightScreenCaptureAccess() ? .granted : .needsApproval
     }
 
     func request() {

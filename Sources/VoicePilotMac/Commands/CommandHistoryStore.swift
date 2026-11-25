@@ -15,11 +15,15 @@ final class CommandHistoryStore: ObservableObject {
     @Published private(set) var entries: [CommandHistoryEntry] = []
 
     func append(rawText: String, intent: CommandIntent, result: CommandResult) {
+        append(rawText: rawText, intentDescription: intent.displayName, result: result)
+    }
+
+    func append(rawText: String, intentDescription: String, result: CommandResult) {
         entries.insert(
             CommandHistoryEntry(
                 timestamp: Date(),
                 rawText: rawText,
-                intent: intent.displayName,
+                intent: intentDescription,
                 result: result.message,
                 success: result.success
             ),

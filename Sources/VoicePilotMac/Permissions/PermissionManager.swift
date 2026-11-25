@@ -4,13 +4,14 @@ import Combine
 
 enum PermissionStatus: String, Sendable {
     case notDetermined = "Not Determined"
+    case needsApproval = "Needs Approval"
     case granted = "Granted"
     case denied = "Denied"
     case restricted = "Restricted"
     case unknown = "Unknown"
 
     var needsSettingsChange: Bool {
-        self == .denied || self == .restricted
+        self == .needsApproval || self == .denied || self == .restricted
     }
 
     var isMissing: Bool {
@@ -40,6 +41,8 @@ extension PermissionStatus {
         switch self {
         case .notDetermined:
             return "\(permissionName) permission is not determined."
+        case .needsApproval:
+            return "\(permissionName) needs approval in System Settings."
         case .denied:
             return "\(permissionName) permission is denied. Open System Settings to enable it."
         case .restricted:
@@ -71,8 +74,24 @@ final class PermissionManager: ObservableObject {
     private let accessibility = AccessibilityPermissionManager()
     private let screenRecording = ScreenRecordingPermissionManager()
 
-    nonisolated static let stableInstalledAppPath = "\(NSHomeDirectory())/Applications/VoicePilot Mac.app"
-    nonisolated static let stableInstalledAppDisplayPath = "~/Applications/VoicePilot Mac.app"
+    nonisolated static let productionInstalledAppPath = "/Applications/VoicePilot Mac.app"
+    nonisolated static let developerInstalledAppPath = "\(NSHomeDirectory())/Applications/VoicePilot Mac.app"
+    nonisolated static let knownInstalledAppPaths = [productionInstalledAppPath, developerInstalledAppPath]
+
+    nonisolated static var stableInstalledAppPath: String {
+        let runningPath = Bundle.main.bundlePath
+        if knownInstalledAppPaths.contains(runningPath) { return runningPath }
+        if FileManager.default.fileExists(atPath: productionInstalledAppPath) {
+            return productionInstalledAppPath
+        }
+        return developerInstalledAppPath
+    }
+
+    nonisolated static var stableInstalledAppDisplayPath: String {
+        stableInstalledAppPath == developerInstalledAppPath
+            ? "~/Applications/VoicePilot Mac.app"
+            : productionInstalledAppPath
+    }
 
     func refresh() {
         snapshot = PermissionSnapshot(
@@ -83,7 +102,7 @@ final class PermissionManager: ObservableObject {
         )
         lastCheckDate = Date()
         let bundlePath = Bundle.main.bundlePath
-        isRunningFromStableInstalledPath = bundlePath == Self.stableInstalledAppPath
+        isRunningFromStableInstalledPath = Self.knownInstalledAppPaths.contains(bundlePath)
         isRunningFromBuildTemporaryPath = bundlePath.contains("/.build/") || bundlePath.hasSuffix(".build/VoicePilotMac.app")
     }
 
@@ -92,7 +111,7 @@ final class PermissionManager: ObservableObject {
         snapshot.speech = speech.status()
         lastCheckDate = Date()
         let bundlePath = Bundle.main.bundlePath
-        isRunningFromStableInstalledPath = bundlePath == Self.stableInstalledAppPath
+        isRunningFromStableInstalledPath = Self.knownInstalledAppPaths.contains(bundlePath)
         isRunningFromBuildTemporaryPath = bundlePath.contains("/.build/") || bundlePath.hasSuffix(".build/VoicePilotMac.app")
     }
 
@@ -180,7 +199,7 @@ final class PermissionManager: ObservableObject {
             lastRequestResult = "Revealed installed app: \(Self.stableInstalledAppDisplayPath)"
             lastPermissionError = ""
         } else {
-            lastRequestResult = "Installed app not found at \(Self.stableInstalledAppDisplayPath). Run Scripts/install_dev_app.sh."
+            lastRequestResult = "Installed app not found at \(Self.stableInstalledAppDisplayPath). Move VoicePilot Mac.app into Applications and reopen it."
             lastPermissionError = lastRequestResult
         }
     }

@@ -2,25 +2,44 @@ import SwiftUI
 
 struct MainSettingsView: View {
     @EnvironmentObject private var model: VoicePilotAppModel
+    @State private var selectedTab: SettingsTab = .companion
+
+    private enum SettingsTab: Hashable {
+        case companion
+        case permissions
+        case controls
+        case history
+        case diagnostics
+    }
 
     var body: some View {
-        TabView {
+        TabView(selection: $selectedTab) {
+            CompanionSettingsView(settings: model.settings, permissions: model.permissions, modelHealth: model.modelHealth)
+                .tag(SettingsTab.companion)
+                .tabItem {
+                    Label("Companion", systemImage: "cursorarrow.rays")
+                }
+
             PermissionView()
+                .tag(SettingsTab.permissions)
                 .tabItem {
                     Label("Permission Assistant", systemImage: "checkmark.shield")
                 }
 
             ControlsSettingsView(settings: model.settings)
+                .tag(SettingsTab.controls)
                 .tabItem {
                     Label("Controls", systemImage: "slider.horizontal.3")
                 }
 
             CommandHistoryView(history: model.history)
+                .tag(SettingsTab.history)
                 .tabItem {
                     Label("History", systemImage: "clock.arrow.circlepath")
                 }
 
             DiagnosticsView()
+                .tag(SettingsTab.diagnostics)
                 .tabItem {
                     Label("Diagnostics", systemImage: "stethoscope")
                 }
@@ -94,6 +113,7 @@ struct DiagnosticsView: View {
             diagnosticRow("Last permission error", model.permissions.lastPermissionError.isEmpty ? "-" : model.permissions.lastPermissionError)
             diagnosticRow("wantsListening", model.wantsListening ? "true" : "false")
             diagnosticRow("isListening", model.isListening ? "true" : "false")
+            diagnosticRow("wakeWordListening", model.isWakeWordListening ? "true" : "false")
             diagnosticRow("Listening lifecycle", model.listeningLifecycle.label)
             diagnosticRow("lastStartListeningClickedAt", model.startDiagnostics.lastStartListeningClickedAt?.formatted(date: .abbreviated, time: .standard) ?? "Never")
             diagnosticRow("startListeningStep", model.startDiagnostics.startListeningStep)
@@ -123,6 +143,9 @@ struct DiagnosticsView: View {
             diagnosticRow("Last manual command", model.lastManualCommand.isEmpty ? "-" : model.lastManualCommand)
             diagnosticRow("Last transcript", model.transcript.isEmpty ? "-" : model.transcript)
             diagnosticRow("Last parsed command", model.parsedCommand.isEmpty ? "-" : model.parsedCommand)
+            diagnosticRow("AI backend", model.aiBackend.isEmpty ? "-" : model.aiBackend)
+            diagnosticRow("AI status", model.aiStatus)
+            diagnosticRow("Assistant memory", model.assistantMemorySummary)
             diagnosticRow("Last result", model.lastResult.isEmpty ? "-" : model.lastResult)
             diagnosticRow("Last error", model.lastError.isEmpty ? "-" : model.lastError)
             diagnosticRow("Last app launch target", launch.displayName)
@@ -284,6 +307,9 @@ struct DiagnosticsView: View {
                 Button("Show Cursor Assistant") { model.showCursorAssistant() }
                 Button("Hide Cursor Assistant") { model.hideCursorAssistant() }
                 Button("Test Open Safari") { model.handleManualCommand("open Safari") }
+                Button("Test Open Mail") { model.handleManualCommand("open Mail") }
+                Button("Test Click First Result") { model.handleManualCommand("click first result") }
+                Button("Test Open Second Link") { model.handleManualCommand("open second link") }
                 Button("Test Open Chrome") { model.handleManualCommand("open Chrome") }
                 Button("Test Open Finder") { model.handleManualCommand("open Finder") }
                 Button("Test Open Terminal") { model.handleManualCommand("open Terminal") }
@@ -325,18 +351,114 @@ struct DiagnosticsView: View {
 
 struct ControlsSettingsView: View {
     @ObservedObject var settings: AppSettings
+    @EnvironmentObject private var model: VoicePilotAppModel
 
     var body: some View {
         Form {
-            Picker("Language mode", selection: $settings.languageMode) {
-                ForEach(CommandLanguageMode.allCases) { mode in
-                    Text(mode.rawValue).tag(mode)
+            Section("Voice control") {
+                Picker("Language mode", selection: $settings.languageMode) {
+                    ForEach(CommandLanguageMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+
+                Toggle("HUD enabled", isOn: $settings.hudEnabled)
+                Toggle("Cursor assistant enabled", isOn: $settings.cursorAssistantEnabled)
+                Toggle("Safety mode", isOn: $settings.safetyModeEnabled)
+                Toggle("Use local AI for every command", isOn: $settings.preferAIForCommands)
+                Picker("Web searches open in", selection: $settings.preferredBrowser) {
+                    ForEach(PreferredBrowser.allCases) { browser in
+                        Text(browser.rawValue).tag(browser)
+                    }
+                }
+                LabeledContent("Push to talk", value: "Hold Control + Option")
+            }
+
+            Section("Speech recognition") {
+                Picker("Engine", selection: $settings.speechEngine) {
+                    ForEach(SpeechEngineMode.allCases) { engine in
+                        Text(engine.rawValue).tag(engine)
+                    }
+                }
+                TextField("Local voice service", text: $settings.localVoiceEndpoint)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(settings.speechEngine != .localService)
+                Toggle("Speak results out loud", isOn: $settings.spokenRepliesEnabled)
+                Toggle("Start the voice service automatically", isOn: $settings.autoStartVoiceService)
+                    .disabled(settings.speechEngine != .localService)
+                TextField("Voice service project folder", text: $settings.localVoiceProjectPath)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(settings.speechEngine != .localService || !settings.autoStartVoiceService)
+
+                Text("The local service recognises Uzbek far better than Apple Speech and answers in an Uzbek voice. Everything runs on this Mac. With auto-start on, VoicePilot launches and stops the service itself — the first start takes a while because speech models load. Apple Speech needs no service but mishears Uzbek.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Button(model.isLocalVoiceTestRunning ? "Testing..." : "Test voice service") {
+                        model.testLocalVoiceService()
+                    }
+                    .disabled(settings.speechEngine != .localService || model.isLocalVoiceTestRunning)
+
+                    Text(model.localVoiceStatus)
+                        .font(.caption)
+                        .foregroundStyle(model.localVoiceStatus.hasPrefix("Connected") ? Color.green : Color.secondary)
+                        .lineLimit(2)
                 }
             }
 
-            Toggle("HUD enabled", isOn: $settings.hudEnabled)
-            Toggle("Cursor assistant enabled", isOn: $settings.cursorAssistantEnabled)
-            Toggle("Safety mode", isOn: $settings.safetyModeEnabled)
+            Section("AI brain") {
+                Toggle("Use AI for commands the fast parser does not know", isOn: $settings.aiEnabled)
+
+                Picker("Mode", selection: $settings.aiMode) {
+                    ForEach(AIExecutionMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+                .disabled(!settings.aiEnabled)
+
+                TextField("Ollama endpoint", text: $settings.ollamaEndpoint)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(!settings.aiEnabled)
+                TextField("Local model", text: $settings.ollamaLocalModel)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(!settings.aiEnabled || settings.aiMode == .cloudOnly)
+                TextField("Cloud model", text: $settings.ollamaCloudModel)
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(!settings.aiEnabled || settings.aiMode == .localOnly)
+
+                Text("Cloud mode uses the local Ollama app after `ollama signin`; prompts stay local when the local model succeeds.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack {
+                    Button(model.isAITestRunning ? "Testing..." : "Test AI connection") {
+                        model.testAIProvider()
+                    }
+                    .disabled(!settings.aiEnabled || model.isAITestRunning)
+
+                    Text(model.aiStatus)
+                        .font(.caption)
+                        .foregroundStyle(model.aiBackend.isEmpty ? Color.secondary : Color.green)
+                        .lineLimit(2)
+                }
+            }
+
+            Section("Local assistant memory") {
+                LabeledContent("Working context", value: model.assistantMemorySummary)
+                Text("VoicePilot locally remembers the active workflow, app, subject, last successful action, and a bounded list of recent outcomes. Typed text and email contents are not persisted.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Stored locally in Application Support")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Clear Memory", role: .destructive) {
+                        model.clearAssistantMemory()
+                    }
+                }
+            }
         }
         .padding(20)
     }

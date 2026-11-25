@@ -60,6 +60,14 @@ final class AppLauncher: ObservableObject {
         "safari": "safari",
         "chrome": "google chrome",
         "google chrome": "google chrome",
+        "chromeni": "google chrome",
+        "chromni": "google chrome",
+        "crome": "google chrome",
+        "chrom": "google chrome",
+        "krom": "google chrome",
+        "kromni": "google chrome",
+        "xrom": "google chrome",
+        "xromni": "google chrome",
         "spotify": "spotify",
         "finder": "finder",
         "terminal": "terminal",
@@ -70,9 +78,27 @@ final class AppLauncher: ObservableObject {
         "notes": "notes",
         "textedit": "textedit",
         "text edit": "textedit",
+        "mail": "mail",
+        "email": "mail",
+        "messages": "messages",
+        "message": "messages",
+        "calendar": "calendar",
+        "kalendar": "calendar",
+        "reminders": "reminders",
+        "eslatmalar": "reminders",
+        "calculator": "calculator",
+        "kalkulyator": "calculator",
+        "music": "music",
+        "photos": "photos",
+        "rasmlar": "photos",
+        "preview": "preview",
         "vscode": "visual studio code",
         "vs code": "visual studio code",
         "visual studio code": "visual studio code",
+        "onedesk": "onedesk",
+        "one desk": "onedesk",
+        "onedeskni": "onedesk",
+        "one deskni": "onedesk",
         "xcode": "xcode"
     ]
 
@@ -117,6 +143,46 @@ final class AppLauncher: ObservableObject {
             bundleIdentifier: "com.apple.TextEdit",
             fallbackPaths: ["/System/Applications/TextEdit.app", "/Applications/TextEdit.app"]
         ),
+        "mail": AppLaunchTarget(
+            displayName: "Mail",
+            bundleIdentifier: "com.apple.mail",
+            fallbackPaths: ["/System/Applications/Mail.app", "/Applications/Mail.app"]
+        ),
+        "messages": AppLaunchTarget(
+            displayName: "Messages",
+            bundleIdentifier: "com.apple.MobileSMS",
+            fallbackPaths: ["/System/Applications/Messages.app", "/Applications/Messages.app"]
+        ),
+        "calendar": AppLaunchTarget(
+            displayName: "Calendar",
+            bundleIdentifier: "com.apple.iCal",
+            fallbackPaths: ["/System/Applications/Calendar.app", "/Applications/Calendar.app"]
+        ),
+        "reminders": AppLaunchTarget(
+            displayName: "Reminders",
+            bundleIdentifier: "com.apple.reminders",
+            fallbackPaths: ["/System/Applications/Reminders.app", "/Applications/Reminders.app"]
+        ),
+        "calculator": AppLaunchTarget(
+            displayName: "Calculator",
+            bundleIdentifier: "com.apple.calculator",
+            fallbackPaths: ["/System/Applications/Calculator.app", "/Applications/Calculator.app"]
+        ),
+        "music": AppLaunchTarget(
+            displayName: "Music",
+            bundleIdentifier: "com.apple.Music",
+            fallbackPaths: ["/System/Applications/Music.app", "/Applications/Music.app"]
+        ),
+        "photos": AppLaunchTarget(
+            displayName: "Photos",
+            bundleIdentifier: "com.apple.Photos",
+            fallbackPaths: ["/System/Applications/Photos.app", "/Applications/Photos.app"]
+        ),
+        "preview": AppLaunchTarget(
+            displayName: "Preview",
+            bundleIdentifier: "com.apple.Preview",
+            fallbackPaths: ["/System/Applications/Preview.app", "/Applications/Preview.app"]
+        ),
         "xcode": AppLaunchTarget(
             displayName: "Xcode",
             bundleIdentifier: "com.apple.dt.Xcode",
@@ -124,6 +190,11 @@ final class AppLauncher: ObservableObject {
         ),
         "visual studio code": AppLaunchTarget(
             displayName: "Visual Studio Code",
+            bundleIdentifier: "com.microsoft.VSCode",
+            fallbackPaths: ["/Applications/Visual Studio Code.app"]
+        ),
+        "onedesk": AppLaunchTarget(
+            displayName: "OneDesk",
             bundleIdentifier: "com.microsoft.VSCode",
             fallbackPaths: ["/Applications/Visual Studio Code.app"]
         )
@@ -134,6 +205,14 @@ final class AppLauncher: ObservableObject {
         let canonicalName = appAliases[normalized] ?? normalized
         guard let target = targets[canonicalName] else {
             return failUnknownApp(requestedName: requestedName, normalizedName: normalized)
+        }
+
+        if canonicalName == "onedesk" {
+            return openOneDeskProject(
+                requestedName: requestedName,
+                normalizedName: normalized,
+                target: target
+            )
         }
 
         log("requested app name: \(requestedName)")
@@ -163,6 +242,30 @@ final class AppLauncher: ObservableObject {
         configuration.activates = true
         configuration.hides = false
 
+        if let runningApp = runningApplication(bundleIdentifier: target.bundleIdentifier) {
+            // Reopen instead of only activating, so an app whose windows are all
+            // closed creates a new window, matching a Dock icon click.
+            let reopen = await launchApplication(at: appURL, configuration: configuration)
+            let activated = runningApp.activate(options: [.activateAllWindows])
+            let reopenResult = reopen.error == nil
+                ? "sent reopen"
+                : "reopen failed: \(reopen.error?.localizedDescription ?? "unknown error")"
+            let activationResult = "\(reopenResult); \(activated ? "activated existing app" : "existing app activation returned false")"
+            updateDiagnostics(
+                requestedName: requestedName,
+                normalizedName: normalized,
+                target: target,
+                urlResult: resolution.urlResult,
+                fallbackPath: resolution.fallbackPath,
+                launchResult: "already running",
+                activationResult: activationResult,
+                running: true,
+                error: ""
+            )
+            log("app already running; \(activationResult)")
+            return .ok("Opened \(target.displayName)")
+        }
+
         let launch = await launchApplication(at: appURL, configuration: configuration)
         if let error = launch.error {
             let message = "Failed to open \(target.displayName): \(error.localizedDescription)"
@@ -185,7 +288,7 @@ final class AppLauncher: ObservableObject {
         let isRunning = runningApp != nil
         let activationResult: String
         if let runningApp {
-            let activated = runningApp.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            let activated = runningApp.activate(options: [.activateAllWindows])
             activationResult = activated ? "activated" : "activation request returned false"
         } else if target.bundleIdentifier == "com.apple.finder" {
             NSWorkspace.shared.activateFileViewerSelecting([])
@@ -220,6 +323,60 @@ final class AppLauncher: ObservableObject {
             return .ok("Opened \(target.displayName)")
         }
         return .failed("Failed to open \(target.displayName): \(error)")
+    }
+
+    private func openOneDeskProject(
+        requestedName: String,
+        normalizedName: String,
+        target: AppLaunchTarget
+    ) -> CommandResult {
+        let projectPath = UserDefaults.standard.string(forKey: "onedesk.projectPath") ?? ""
+        guard !projectPath.isEmpty else {
+            return .failed("OneDesk project path is not configured. Run: defaults write com.voicepilot.mac onedesk.projectPath /path/to/project")
+        }
+        guard FileManager.default.fileExists(atPath: projectPath) else {
+            return .failed("OneDesk project was not found at \(projectPath).")
+        }
+
+        let resolution = resolveURL(for: target)
+        guard resolution.url != nil else {
+            return .failed("Visual Studio Code is not installed or cannot be opened.")
+        }
+
+        let codeLauncherPath = "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+        guard FileManager.default.isExecutableFile(atPath: codeLauncherPath) else {
+            return .failed("Visual Studio Code command launcher was not found.")
+        }
+
+        let openError: Error?
+        do {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: codeLauncherPath)
+            process.arguments = ["--reuse-window", projectPath]
+            process.standardOutput = FileHandle.nullDevice
+            process.standardError = FileHandle.nullDevice
+            try process.run()
+            openError = nil
+        } catch {
+            openError = error
+        }
+        let opened = openError == nil
+        let message = opened
+            ? "Opened OneDesk in Visual Studio Code"
+            : "Failed to open OneDesk in Visual Studio Code: \(openError?.localizedDescription ?? "unknown error")"
+        updateDiagnostics(
+            requestedName: requestedName,
+            normalizedName: normalizedName,
+            target: target,
+            urlResult: projectPath,
+            fallbackPath: resolution.fallbackPath,
+            launchResult: message,
+            activationResult: opened ? "OneDesk folder opened in Visual Studio Code" : "folder open failed",
+            running: opened,
+            error: opened ? "" : message
+        )
+        log(message)
+        return opened ? .ok(message) : .failed(message)
     }
 
     private func resolveURL(for target: AppLaunchTarget) -> (url: URL?, urlResult: String, fallbackPath: String) {

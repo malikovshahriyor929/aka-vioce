@@ -4,7 +4,7 @@ import ApplicationServices
 @MainActor
 struct AccessibilityPermissionManager {
     func status() -> PermissionStatus {
-        AXIsProcessTrusted() ? .granted : .denied
+        AXIsProcessTrusted() ? .granted : .needsApproval
     }
 
     func promptIfNeeded() {

@@ -21,6 +21,23 @@ struct MenuBarController: View {
                     .frame(width: 11, height: 11)
             }
 
+            if model.settings.companionEnabled {
+                HStack(spacing: 8) {
+                    Image(systemName: "keyboard")
+                        .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Hold ⌃ Control + ⌥ Option and talk")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("Ask about anything on screen. Let go to send.")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
             PermissionCompactView()
 
             HStack(spacing: 8) {
@@ -80,11 +97,11 @@ struct MenuBarController: View {
             }
 
             VStack(alignment: .leading, spacing: 7) {
-                Text("Manual command")
+                Text(model.settings.companionEnabled ? "Ask or command" : "Manual command")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.secondary)
                 HStack {
-                    TextField("open Safari", text: $manualCommand)
+                    TextField(model.settings.companionEnabled ? "where is the share button?" : "open Safari", text: $manualCommand)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit(runManualCommand)
                     Button {

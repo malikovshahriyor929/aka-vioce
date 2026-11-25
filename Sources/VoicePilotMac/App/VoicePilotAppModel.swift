@@ -12,6 +12,7 @@ final class VoicePilotAppModel: ObservableObject {
     @Published var isSettingsPresented = false
     @Published var hudState: HUDState = .idle
     @Published var isListening = false
+    @Published var isWakeWordListening = false
     @Published var wantsListening = false
     @Published var isSpeechCaptureTestRunning = false
     @Published var speechCaptureTestResult = "Not run."
@@ -23,34 +24,59 @@ final class VoicePilotAppModel: ObservableObject {
     @Published var startListeningDoctorResults: [DoctorResult] = []
     @Published var isStartListeningDoctorRunning = false
     @Published var listeningLifecycle: ListeningLifecycleState = .idle
+    @Published var aiStatus = "AI has not been tested."
+    @Published var aiBackend = ""
+    @Published var isAITestRunning = false
+    @Published var localVoiceStatus = "Voice service has not been tested."
+    @Published var isLocalVoiceTestRunning = false
+    @Published var companionStatus = "Hold Control + Option, ask about anything on screen, then let go."
+    @Published var isCompanionTestRunning = false
+    @Published var lastCompanionSnapshotSummary = "Not run yet."
 
     let permissions = PermissionManager()
     let speechRecognizer = SpeechRecognizer()
     let settings = AppSettings()
     let history = CommandHistoryStore()
+    let memory = AssistantMemoryStore()
     let emergencyStop = EmergencyStopManager()
     let appLauncher = AppLauncher()
 
     private let parser = CommandParser()
     private let commandExtractor = CommandExtractor()
+    private let uiContextProvider = UIContextProvider()
+    let listeningHotkey = GlobalListeningHotkey()
     private let hudWindow = NotchHUDWindow()
     private let listeningControlWindow = ListeningControlWindow()
-    private let cursorAssistantWindow = CursorAssistantWindow()
-    private let partialTranscriptDebouncer = Debouncer(delay: .milliseconds(950))
+    let cursorAssistantWindow = CursorAssistantWindow()
+    let partialTranscriptDebouncer = Debouncer(delay: .milliseconds(950))
     private var lastProcessedTranscript = ""
     private var lastExecutedCommandText = ""
     private var lastExecutedAt: Date?
-    private var isProcessingSpeechCommand = false
+    var isProcessingSpeechCommand = false
+    private var pendingSpeechCommand = ""
+    private var activeProcessingTranscript = ""
     private var suppressCommandExecution = false
-    private var userRequestedStop = false
+    var userRequestedStop = false
     private var isRestartingAfterCommand = false
     private var startWatchdogTask: Task<Void, Never>?
-    private lazy var router = CommandRouter(
+    var wakeWordTransitionTask: Task<Void, Never>?
+    var wakeWordTriggerInProgress = false
+    let utteranceRecorder = UtteranceRecorder()
+    private let voicePlayer = LocalVoicePlayer()
+    let voiceServiceLauncher = LocalVoiceServiceLauncher.shared
+    var localVoiceService: LocalVoiceService {
+        LocalVoiceService(baseURL: settings.localVoiceEndpoint)
+    }
+    var usesLocalSpeechService: Bool {
+        settings.speechEngine == .localService
+    }
+    lazy var router = CommandRouter(
         appLauncher: appLauncher,
         settings: settings,
         permissionManager: permissions,
+        memory: memory,
         emergencyStop: emergencyStop,
-        onStop: { [weak self] in self?.speechRecognizer.stop() },
+        onStop: { [weak self] in self?.stopListening() },
         onAccessibilityRequired: { [weak self] in
             self?.openPrivacySettings(.accessibility)
             self?.showPermissionError("Accessibility permission required.")
@@ -59,38 +85,105 @@ final class VoicePilotAppModel: ObservableObject {
 
     private var cancellables = Set<AnyCancellable>()
 
+    // Companion (push-to-talk, screen-aware answers, pointing).
+    let pushToTalkRecorder = PushToTalkRecorder()
+    let modelHealth = ModelHealthMonitor()
+    let replySpeaker = ReplySpeaker()
+    let screenCollector = ScreenContextCollector()
+    var isPushToTalkActive = false
+    var companionTurnTask: Task<Void, Never>?
+    var companionConversation: [CompanionTurn] = []
+    var companionConversationUpdatedAt: Date?
+    var pendingCompanionPlan: PendingCompanionPlan?
+
     var canStartListening: Bool {
-        !wantsListening && !speechRecognizer.state.isListening && !listeningLifecycle.isStartingOrListening
+        !wantsListening && !listeningLifecycle.isStartingOrListening
     }
 
     var canStopListening: Bool {
-        wantsListening || speechRecognizer.state.isListening || listeningLifecycle.isStartingOrListening
+        wantsListening || isListening || listeningLifecycle.isStartingOrListening
     }
 
     init() {
         permissions.refresh()
+        listeningHotkey.start(
+            onPress: { [weak self] in self?.beginPushToTalk() },
+            onRelease: { [weak self] in self?.endPushToTalk() },
+            onCancel: { [weak self] in self?.cancelPushToTalk() }
+        )
+        pushToTalkRecorder.onLevel = { [weak self] level in
+            self?.cursorAssistantWindow.setAudioLevel(level)
+        }
+        pushToTalkRecorder.onPartialTranscript = { [weak self] text in
+            self?.pushToTalkHeard(text)
+        }
+        if settings.companionEnabled {
+            ScreenTextRecognizer.warmUp()
+            Task { [weak self] in
+                guard let self else { return }
+                await self.modelHealth.repairSettings(self.settings)
+                await self.modelHealth.check(settings: self.settings)
+                self.modelHealth.preload(settings: self.settings)
+            }
+        }
+        Publishers.CombineLatest3(settings.$englishVoiceID, settings.$russianVoiceID, settings.$voiceRate)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] english, russian, rate in
+                self?.replySpeaker.preferredVoices = ["en": english, "ru": russian]
+                self?.replySpeaker.rateMultiplier = Float(rate)
+            }
+            .store(in: &cancellables)
+        replySpeaker.onFinish = { [weak self] in
+            guard let self, self.companionTurnTask == nil, !self.isPushToTalkActive else { return }
+            self.scheduleWakeWordRestart(after: .milliseconds(500))
+        }
         if let missing = permissions.snapshot.missingRequiredForListening {
             hudState = .permissionNeeded
             lastResult = missing
         }
         speechRecognizer.onFinalTranscript = { [weak self] text in
             Task { @MainActor in
-                await self?.handleFinalTranscript(text)
+                guard let self else { return }
+                if self.isWakeWordListening {
+                    self.handleWakeWordTranscript(text)
+                } else {
+                    await self.handleFinalTranscript(text)
+                }
             }
+        }
+
+        utteranceRecorder.onUtterance = { [weak self] wav in
+            Task { @MainActor in await self?.handleLocalUtterance(wav) }
+        }
+
+        // Warm the voice service at launch so the first command is not the
+        // thing that waits for models to load.
+        if settings.speechEngine == .localService, settings.autoStartVoiceService {
+            Task { [weak self] in await self?.ensureVoiceServiceRunning() }
         }
 
         speechRecognizer.$partialTranscript
             .receive(on: RunLoop.main)
             .sink { [weak self] value in
                 guard let self else { return }
-                self.transcript = value
                 if !value.isEmpty {
+                    if self.isWakeWordListening {
+                        self.handleWakeWordTranscript(value)
+                        self.transcript = ""
+                        self.refreshHUD()
+                        return
+                    }
+                    self.transcript = value
                     self.listeningLifecycle = .hearingPartialTranscript
                     self.hudState = .listening
                     self.lastResult = "Hearing: \(value)"
-                    if !self.isProcessingSpeechCommand {
+                    if self.isProcessingSpeechCommand {
+                        self.pendingSpeechCommand = value
+                    } else {
                         self.scheduleDebouncedCommandProcessing(value)
                     }
+                } else if !self.isWakeWordListening {
+                    self.transcript = ""
                 }
                 self.refreshHUD()
             }
@@ -100,14 +193,28 @@ final class VoicePilotAppModel: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] state in
                 guard let self else { return }
+                guard state == self.speechRecognizer.state else {
+                    SpeechLogStore.shared.append("Ignored stale published speech state: \(state.label); current: \(self.speechRecognizer.state.label)")
+                    return
+                }
                 if case .failed(let message) = state {
+                    let wasWakeWordListening = self.isWakeWordListening
+                    if wasWakeWordListening {
+                        self.isWakeWordListening = false
+                        self.wakeWordTriggerInProgress = false
+                    }
                     self.lastError = message
                     self.lastResult = "Speech error: \(message)"
-                    self.failStartListening(message)
+                    if !wasWakeWordListening {
+                        self.failStartListening(message)
+                    }
                     if self.wantsListening {
                         self.startDiagnostics.didUnexpectedlyStop = true
                         self.startDiagnostics.unexpectedStopReason = message
                         self.startDiagnostics.lastStartListeningFailureReason = message
+                    }
+                    if wasWakeWordListening {
+                        self.scheduleWakeWordRestart(after: .seconds(1))
                     }
                 }
                 if state.isListening, self.wantsListening {
@@ -115,17 +222,26 @@ final class VoicePilotAppModel: ObservableObject {
                     self.lastResult = "Listening... say a command"
                     self.showListeningControl()
                 }
+                if state.isListening, self.isWakeWordListening, !self.wantsListening {
+                    self.listeningLifecycle = .idle
+                    self.hudState = .idle
+                    self.lastResult = "Say “OneDesk” to start listening."
+                }
                 if self.wantsListening,
                    !self.userRequestedStop,
                    !self.isRestartingAfterCommand,
+                   (self.listeningLifecycle == .listening || self.listeningLifecycle == .hearingPartialTranscript),
                    case .idle = state {
+                    let reason = self.speechRecognizer.lastStopReason.isEmpty
+                        ? "Speech recognition stopped unexpectedly."
+                        : self.speechRecognizer.lastStopReason
                     self.startDiagnostics.didUnexpectedlyStop = true
-                    self.startDiagnostics.unexpectedStopReason = self.speechRecognizer.lastStopReason
-                    self.failStartListening(self.speechRecognizer.lastStopReason)
+                    self.startDiagnostics.unexpectedStopReason = reason
+                    self.failStartListening(reason)
                 } else {
                     self.syncHUDStateWithSpeech()
                 }
-                self.isListening = state.isListening
+                self.isListening = state.isListening && self.wantsListening
                 self.refreshHUD()
             }
             .store(in: &cancellables)
@@ -140,7 +256,7 @@ final class VoicePilotAppModel: ObservableObject {
         settings.$cursorAssistantEnabled
             .receive(on: RunLoop.main)
             .sink { [weak self] enabled in
-                enabled ? self?.cursorAssistantWindow.show() : self?.cursorAssistantWindow.hide()
+                enabled ? self?.refreshHUD() : self?.cursorAssistantWindow.hide()
             }
             .store(in: &cancellables)
 
@@ -150,11 +266,28 @@ final class VoicePilotAppModel: ObservableObject {
                 self?.refreshPermissions()
             }
             .store(in: &cancellables)
+
+        NotificationCenter.default.publisher(for: .voicePilotAppWillTerminate)
+            .sink { [weak self] _ in
+                self?.shutdownManagedVoiceService()
+            }
+            .store(in: &cancellables)
+
+        wakeWordTransitionTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled else { return }
+            await self?.beginWakeWordListeningIfPossible()
+        }
+
     }
 
     func startListening() {
         Task {
             SpeechLogStore.shared.append("Start Listening action reached app model")
+            wakeWordTransitionTask?.cancel()
+            wakeWordTransitionTask = nil
+            wakeWordTriggerInProgress = false
+            isWakeWordListening = false
             settings.hudEnabled = true
             userRequestedStop = false
             startWatchdogTask?.cancel()
@@ -256,6 +389,11 @@ final class VoicePilotAppModel: ObservableObject {
             showListeningControl()
             refreshHUD()
             armStartWatchdog()
+            if usesLocalSpeechService {
+                startLocalSpeechListening()
+                return
+            }
+
             SpeechLogStore.shared.append("Start flow: calling SpeechRecognizer.start")
             let started = await speechRecognizer.start()
             if case .failed = listeningLifecycle { return }
@@ -284,23 +422,184 @@ final class VoicePilotAppModel: ObservableObject {
         }
     }
 
+    // MARK: - Local Uzbek speech service
+
+    /// Listens through the local Uzbek STT service instead of Apple Speech.
+    /// Recognition happens on this Mac; nothing is sent to Apple or the cloud.
+    private func startLocalSpeechListening() {
+        startWatchdogTask?.cancel()
+        do {
+            try utteranceRecorder.start()
+        } catch {
+            isListening = false
+            wantsListening = false
+            startDiagnostics.lastStartListeningFailureReason = error.localizedDescription
+            failStartListening(error.localizedDescription)
+            refreshHUD()
+            return
+        }
+        isListening = true
+        listeningLifecycle = .listening
+        startDiagnostics.speechRecognizerStartResult = "listening (local service)"
+        startDiagnostics.startListeningStep = "Listening"
+        hudState = .listening
+        lastResult = "Listening... say a command"
+        showListeningControl()
+        refreshHUD()
+        SpeechLogStore.shared.append("Start flow: local Uzbek service listening")
+
+        // Surface an unreachable backend immediately instead of after the
+        // user has already spoken a command.
+        Task { [weak self] in
+            guard let self else { return }
+            if await !self.ensureVoiceServiceRunning() {
+                self.lastResult = self.localVoiceStatus
+                self.hudState = .error
+                self.refreshHUD()
+            }
+        }
+    }
+
+    private func handleLocalUtterance(_ wav: Data) async {
+        // Utterances recorded while VoicePilot is talking are its own voice.
+        guard wantsListening, !isProcessingSpeechCommand, !replySpeaker.isSpeaking else { return }
+        listeningLifecycle = .processingCommand
+        hudState = .processing
+        lastResult = "Recognising speech..."
+        refreshHUD()
+        do {
+            let text = try await localVoiceService.transcribe(wav: wav)
+            SpeechLogStore.shared.append("Local service transcript: \(text)")
+            transcript = text
+            await handleFinalTranscript(text, isCompleteUtterance: true)
+        } catch LocalVoiceService.ServiceError.emptyTranscript {
+            // Background noise that passed the energy gate; keep listening.
+            listeningLifecycle = .listening
+            hudState = .listening
+            lastResult = "Listening... say a command"
+            refreshHUD()
+        } catch {
+            lastError = error.localizedDescription
+            aiStatus = error.localizedDescription
+            hudState = .error
+            lastResult = error.localizedDescription
+            refreshHUD()
+        }
+    }
+
+    /// Brings the voice service up if it is not already serving. Reuses a
+    /// service the user started themselves rather than starting a second one.
+    @discardableResult
+    func ensureVoiceServiceRunning() async -> Bool {
+        let service = localVoiceService
+        if await service.isReachable() {
+            if !localVoiceStatus.hasPrefix("Connected") { warmUpVoiceModels(service) }
+            localVoiceStatus = "Connected: voice service is running."
+            return true
+        }
+        guard settings.autoStartVoiceService else {
+            localVoiceStatus = "Voice service is not running and auto-start is off."
+            SpeechLogStore.shared.append("Voice service: auto-start is off")
+            return false
+        }
+        if !LocalVoiceServiceLauncher.isProject(settings.localVoiceProjectPath),
+           let found = LocalVoiceServiceLauncher.locateProject() {
+            SpeechLogStore.shared.append("Voice service: project moved, using \(found)")
+            settings.localVoiceProjectPath = found
+        }
+        localVoiceStatus = "Starting voice service (first start loads models)..."
+        SpeechLogStore.shared.append("Voice service: starting from \(settings.localVoiceProjectPath)")
+        do {
+            try await voiceServiceLauncher.startIfNeeded(
+                projectPath: settings.localVoiceProjectPath,
+                service: service
+            )
+            // startIfNeeded returns early while an earlier launch is still
+            // installing or loading models; only a live endpoint is "ready".
+            guard await service.isReachable() else {
+                let detail = voiceServiceLauncher.startupDetail
+                localVoiceStatus = detail.isEmpty
+                    ? "Voice service is still starting (the first start installs and loads speech models)..."
+                    : "Voice service is still starting: \(detail)"
+                SpeechLogStore.shared.append("Voice service: still starting")
+                return false
+            }
+            localVoiceStatus = "Connected: voice service started automatically."
+            SpeechLogStore.shared.append("Voice service: ready")
+            warmUpVoiceModels(service)
+            return true
+        } catch {
+            localVoiceStatus = error.localizedDescription
+            SpeechLogStore.shared.append("Voice service failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    /// The service loads its speech models on first use (about 20 s for
+    /// recognition), so load them now instead of on the user's first question.
+    private func warmUpVoiceModels(_ service: LocalVoiceService) {
+        Task.detached(priority: .utility) {
+            let silence = UtteranceRecorder.wavData(from: [Int16](repeating: 0, count: 8_000), sampleRate: 16_000)
+            _ = try? await service.transcribe(wav: silence)
+            _ = try? await service.synthesize("Salom")
+        }
+    }
+
+    /// Stops only a service this app started, so quitting leaves no orphan.
+    func shutdownManagedVoiceService() {
+        voicePlayer.stop()
+        replySpeaker.stop()
+        voiceServiceLauncher.stop()
+    }
+
+    /// Confirms the service is up and that it can actually speak, since a
+    /// reachable service with a broken voice still fails the user.
+    func testLocalVoiceService() {
+        guard !isLocalVoiceTestRunning else { return }
+        isLocalVoiceTestRunning = true
+        localVoiceStatus = "Testing..."
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isLocalVoiceTestRunning = false }
+            guard await self.ensureVoiceServiceRunning() else { return }
+            let service = self.localVoiceService
+            do {
+                let audio = try await service.synthesize("Salom, men tayyorman.")
+                self.voicePlayer.play(audio)
+                self.localVoiceStatus = "Connected: Uzbek speech and voice are working."
+            } catch {
+                self.localVoiceStatus = "Reachable, but speech failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    /// Reads a short confirmation aloud through the local Uzbek voice.
+    private func speakResult(_ text: String) {
+        speakReply(text)
+    }
+
     func stopListening() {
         partialTranscriptDebouncer.cancel()
         startWatchdogTask?.cancel()
         userRequestedStop = true
         listeningLifecycle = .stoppingByUser
         wantsListening = false
+        isWakeWordListening = false
         speechRecognizer.stop()
+        utteranceRecorder.stop()
+        voicePlayer.stop()
+        replySpeaker.stop()
         isListening = false
         listeningLifecycle = .stopped
         hudState = .stopped
         lastResult = "Stopped listening."
         showListeningControl()
         refreshHUD()
+        scheduleWakeWordRestart(after: .milliseconds(450))
     }
 
     func toggleListening() {
-        speechRecognizer.state.isListening ? stopListening() : startListening()
+        canStopListening ? stopListening() : startListening()
     }
 
     func showHUD() {
@@ -345,9 +644,15 @@ final class VoicePilotAppModel: ObservableObject {
 
     func refreshPermissions() {
         permissions.refresh()
-        if wantsListening || speechRecognizer.state.isListening {
+        if wantsListening || isListening {
             lastResult = "Permissions refreshed. Listening only requires Microphone and Speech Recognition."
-            hudState = speechRecognizer.state.isListening ? .listening : hudState
+            hudState = isListening ? .listening : hudState
+            refreshHUD()
+            return
+        }
+        if isWakeWordListening {
+            lastResult = "Say “OneDesk” to start listening."
+            hudState = .idle
             refreshHUD()
             return
         }
@@ -357,6 +662,7 @@ final class VoicePilotAppModel: ObservableObject {
         } else {
             lastResult = "Permissions refreshed."
             hudState = .success
+            scheduleWakeWordRestart(after: .milliseconds(250))
         }
         refreshHUD()
     }
@@ -399,6 +705,27 @@ final class VoicePilotAppModel: ObservableObject {
         }
     }
 
+    func requestListeningPermissions() {
+        Task {
+            lastResult = "Requesting listening permissions..."
+            hudState = .processing
+            refreshHUD()
+            let snapshot = await permissions.requestMicrophoneAndSpeech()
+            if snapshot.microphone == .granted, snapshot.speech == .granted {
+                lastError = ""
+                lastResult = "Microphone and Speech Recognition are ready."
+                hudState = .success
+                scheduleWakeWordRestart(after: .milliseconds(350))
+            } else {
+                let blocker = snapshot.missingRequiredForListening ?? "Listening permissions still need approval."
+                lastError = blocker
+                lastResult = blocker
+                hudState = .permissionNeeded
+            }
+            refreshHUD()
+        }
+    }
+
     func requestSpeechPermission() {
         Task {
             let status = await permissions.requestSpeech()
@@ -420,8 +747,17 @@ final class VoicePilotAppModel: ObservableObject {
     }
 
     func openSettingsWindow() {
-        NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
         NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            let appMenu = NSApp.mainMenu?.items.first?.submenu
+            if let settingsItem = appMenu?.items.first(where: {
+                $0.keyEquivalent == "," || $0.title.hasPrefix("Settings")
+            }), let action = settingsItem.action {
+                NSApp.sendAction(action, to: settingsItem.target, from: settingsItem)
+            } else {
+                NSApp.sendAction(Selector(("showSettingsWindow:")), to: nil, from: nil)
+            }
+        }
         lastResult = "Opened Settings."
         hudState = .success
         refreshHUD()
@@ -464,6 +800,7 @@ final class VoicePilotAppModel: ObservableObject {
         wantsListening = false
         showListeningControl()
         refreshHUD()
+        scheduleWakeWordRestart(after: .seconds(1))
     }
 
     func showListeningControl() {
@@ -490,7 +827,38 @@ final class VoicePilotAppModel: ObservableObject {
     func handleManualCommand(_ text: String) {
         lastManualCommand = text.trimmingCharacters(in: .whitespacesAndNewlines)
         Task {
-            await handleFinalTranscript(text)
+            await handleFinalTranscript(text, isCompleteUtterance: true)
+        }
+    }
+
+    func testAIProvider() {
+        guard !isAITestRunning else { return }
+        Task { @MainActor in
+            isAITestRunning = true
+            aiStatus = "Connecting to Ollama..."
+            hudState = .processing
+            lastResult = aiStatus
+            refreshHUD()
+            defer { isAITestRunning = false }
+
+            do {
+                let provider = LocalModelProvider(configuration: settings.aiConfiguration)
+                let result = try await provider.makeActionPlan(
+                    for: "VoicePilot tayyorligini qisqa o‘zbekcha javob bilan bildir. Hech qanday Mac action bajarma."
+                )
+                aiBackend = result.backend
+                aiStatus = "Connected: \(result.backend)"
+                lastResult = aiStatus
+                lastError = ""
+                hudState = .success
+            } catch {
+                aiBackend = ""
+                aiStatus = error.localizedDescription
+                lastResult = aiStatus
+                lastError = aiStatus
+                hudState = .error
+            }
+            refreshHUD()
         }
     }
 
@@ -501,10 +869,10 @@ final class VoicePilotAppModel: ObservableObject {
             for state in states {
                 hudState = state
                 transcript = state == .listening ? "open Safari" : ""
-                parsedCommand = state == .processing ? "open Safari" : parsedCommand
+                parsedCommand = state == .processing ? "open Safari" : ""
                 lastResult = previewMessage(for: state)
                 refreshHUD()
-                try? await Task.sleep(for: .milliseconds(650))
+                try? await Task.sleep(for: .milliseconds(1_100))
             }
         }
     }
@@ -670,7 +1038,7 @@ final class VoicePilotAppModel: ObservableObject {
 
             add(identity.isStableInstalledPath ? .pass : .warning,
                 "Stable installed path",
-                identity.isStableInstalledPath ? identity.bundlePath : "Run Scripts/install_dev_app.sh and open \(PermissionManager.stableInstalledAppDisplayPath). Current: \(identity.bundlePath)")
+                identity.isStableInstalledPath ? identity.bundlePath : "Move VoicePilot Mac.app into /Applications and reopen it. Current: \(identity.bundlePath)")
             add(identity.bundleIdentifier == "com.voicepilot.mac" ? .pass : .fail,
                 "Bundle id",
                 identity.bundleIdentifier)
@@ -688,7 +1056,7 @@ final class VoicePilotAppModel: ObservableObject {
                 permissions.snapshot.speech.rawValue)
             add(permissions.snapshot.accessibility == .granted ? .pass : .warning,
                 "Accessibility",
-                permissions.snapshot.accessibility == .granted ? "Granted" : "Required only for keyboard, mouse, scroll, typing, search, and future click control.")
+                permissions.snapshot.accessibility == .granted ? "Granted" : "Required for keyboard, mouse, scroll, typing, and semantic click control.")
             add(permissions.snapshot.screenRecording == .granted ? .pass : .warning,
                 "Screen Recording",
                 permissions.snapshot.screenRecording == .granted ? "Granted" : "Not required for Phase 1 voice commands; needed later for OCR/screen understanding.")
@@ -723,7 +1091,7 @@ final class VoicePilotAppModel: ObservableObject {
 
             let blockedFeatures = permissions.snapshot.accessibility == .granted
                 ? "No Phase 1 keyboard/mouse features blocked by Accessibility."
-                : "Blocked: scroll, copy, paste, save, undo, new tab, close tab, type text, search, mouse/keyboard actions, future click actions."
+                : "Blocked: scroll, copy, paste, save, undo, new tab, close tab, type text, and semantic click actions."
             add(permissions.snapshot.accessibility == .granted ? .pass : .warning,
                 "Feature blocks",
                 blockedFeatures)
@@ -766,14 +1134,138 @@ final class VoicePilotAppModel: ObservableObject {
         refreshHUD()
     }
 
-    private func handleFinalTranscript(_ text: String) async {
+    func clearAssistantMemory() {
+        memory.clear()
+        lastResult = "Local assistant memory cleared."
+        hudState = .success
+        refreshHUD()
+    }
+
+    var assistantMemorySummary: String {
+        memory.shortSummary
+    }
+
+    private func handleWakeWordTranscript(_ rawText: String) {
+        guard isWakeWordListening, !wakeWordTriggerInProgress else { return }
+        let text = StringNormalizer.normalize(rawText)
+        guard let remainder = wakeWordRemainder(in: text) else { return }
+
+        let stopPhrases = [
+            "stop", "stop listen", "stop listening", "cancel",
+            "toxta", "to'xta", "tuxta", "tinglashni toxta", "tinglashni to'xta"
+        ]
+        if stopPhrases.contains(remainder) {
+            resetCommandBuffer()
+            transcript = ""
+            hudState = .idle
+            lastResult = "OneDesk is waiting. Say “OneDesk” to start."
+            refreshHUD()
+            return
+        }
+
+        wakeWordTriggerInProgress = true
+        SpeechLogStore.shared.append("Wake word detected: \(text)")
+        lastResult = "OneDesk activated. Listening..."
+        hudState = .processing
+        refreshHUD()
+        startListening()
+    }
+
+    private func wakeWordRemainder(in text: String) -> String? {
+        let words = text.split(separator: " ").map(String.init)
+        guard !words.isEmpty else { return nil }
+
+        for index in words.indices.reversed() {
+            if words[index] == "onedesk" {
+                return words.dropFirst(index + 1).joined(separator: " ")
+            }
+            if words[index] == "one",
+               words.indices.contains(index + 1),
+               words[index + 1] == "desk" {
+                return words.dropFirst(index + 2).joined(separator: " ")
+            }
+        }
+        return nil
+    }
+
+    func scheduleWakeWordRestart(after delay: Duration) {
+        wakeWordTransitionTask?.cancel()
+        wakeWordTransitionTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            await self?.beginWakeWordListeningIfPossible()
+        }
+    }
+
+    private func beginWakeWordListeningIfPossible() async {
+        guard !wantsListening,
+              !isListening,
+              !isProcessingSpeechCommand,
+              !companionOwnsHUD,
+              !replySpeaker.isSpeaking,
+              !listeningLifecycle.isStartingOrListening else { return }
+
+        permissions.refreshListeningPermissionsOnly()
+        guard permissions.snapshot.microphone == .granted,
+              permissions.snapshot.speech == .granted else {
+            isWakeWordListening = false
+            refreshHUD()
+            return
+        }
+
+        if speechRecognizer.state.isListening || speechRecognizer.recognitionTaskActive || speechRecognizer.isAudioEngineRunning {
+            if isWakeWordListening { return }
+            speechRecognizer.stop()
+            try? await Task.sleep(for: .milliseconds(220))
+        }
+
+        guard !wantsListening, !isProcessingSpeechCommand, !companionOwnsHUD else { return }
+        resetCommandBuffer()
+        isWakeWordListening = true
+        wakeWordTriggerInProgress = false
+        userRequestedStop = false
+        isListening = false
+        listeningLifecycle = .idle
+        hudState = .idle
+        lastError = ""
+        lastResult = "Say “OneDesk” to start listening."
+        refreshHUD()
+        SpeechLogStore.shared.append("Starting wake-word listener")
+
+        let started = await speechRecognizer.start()
+        guard isWakeWordListening else { return }
+        if started, speechRecognizer.state.isListening {
+            hudState = .idle
+            lastResult = "Say “OneDesk” to start listening."
+        } else {
+            isWakeWordListening = false
+            let reason = speechRecognizer.lastStopReason.isEmpty
+                ? "Wake-word listener did not start."
+                : speechRecognizer.lastStopReason
+            lastError = reason
+            lastResult = reason
+            hudState = .error
+            scheduleWakeWordRestart(after: .seconds(1))
+        }
+        refreshHUD()
+    }
+
+    /// - Parameter isCompleteUtterance: true for push-to-talk, typed, and
+    ///   locally segmented speech. Those are one clean request, so the whole
+    ///   sentence goes to the AI instead of the last command fragment that
+    ///   continuous Apple Speech transcripts need trimming down to.
+    func handleFinalTranscript(_ text: String, isCompleteUtterance: Bool = false) async {
         guard !isProcessingSpeechCommand else {
-            SpeechLogStore.shared.append("Ignored transcript while command is processing: \(StringNormalizer.normalize(text))")
+            pendingSpeechCommand = text
+            SpeechLogStore.shared.append("Queued transcript while command is processing: \(StringNormalizer.normalize(text))")
             return
         }
 
         let cleanCommand = commandExtractor.extractLatestCommand(from: text)
-        let commandText = cleanCommand.isEmpty ? StringNormalizer.normalize(text) : cleanCommand
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let commandText = isCompleteUtterance && !trimmedText.isEmpty
+            ? trimmedText
+            : (cleanCommand.isEmpty ? StringNormalizer.normalize(text) : cleanCommand)
         guard !commandText.isEmpty else { return }
 
         let normalizedCommand = StringNormalizer.normalize(commandText)
@@ -783,8 +1275,19 @@ final class VoicePilotAppModel: ObservableObject {
         }
 
         isProcessingSpeechCommand = true
+        activeProcessingTranscript = normalizedCommand
+        pendingSpeechCommand = ""
         defer {
             isProcessingSpeechCommand = false
+            let queued = queuedCommandAfterProcessing()
+            activeProcessingTranscript = ""
+            pendingSpeechCommand = ""
+            if let queued {
+                SpeechLogStore.shared.append("Processing queued speech command: \(queued)")
+                Task { @MainActor [weak self] in
+                    await self?.handleFinalTranscript(queued)
+                }
+            }
         }
 
         isRestartingAfterCommand = true
@@ -792,28 +1295,116 @@ final class VoicePilotAppModel: ObservableObject {
             isRestartingAfterCommand = false
         }
 
-        if speechRecognizer.state.isListening || speechRecognizer.recognitionTaskActive || speechRecognizer.isAudioEngineRunning {
-            speechRecognizer.stop()
-        }
-
         transcript = text
-        let intent = parser.parse(commandText)
+        let parsingContext = memory.parsingContext()
+        let intent = parser.parse(commandText, context: parsingContext)
         parsedCommand = intent.displayName
         listeningLifecycle = .processingCommand
         hudState = .processing
         lastResult = "Processing: \(commandText)"
         refreshHUD()
-        let result = await router.route(intent, rawText: commandText)
+        let result: CommandResult
+        let historyIntent: String
+        var successfulContextIntent = intent
+        var alreadySpoken = false
+        let shouldUseAI = settings.aiEnabled
+            && !isImmediateIntent(intent)
+            && (settings.preferAIForCommands || isUnknownIntent(intent))
+            && !(settings.companionEnabled && isConfidentDirectCommand(intent, text: text))
+        if shouldUseAI, settings.companionEnabled {
+            // Stop hands-free recognition so it does not hear the spoken reply.
+            stopSpeechForCommandExecution()
+            let outcome = await runCompanionTurn(commandText, parsedIntent: intent)
+            result = outcome.result
+            historyIntent = outcome.historyIntent
+            alreadySpoken = outcome.spoken
+            if let contextIntent = outcome.contextIntent {
+                successfulContextIntent = contextIntent
+            } else if outcome.result.success, !isUnknownIntent(intent) {
+                successfulContextIntent = .unknown(commandText)
+            }
+        } else if shouldUseAI {
+            lastResult = settings.aiMode == .localThenCloud
+                ? "Thinking locally (cloud fallback enabled)..."
+                : "Thinking with \(settings.aiMode.rawValue)..."
+            refreshHUD()
+            do {
+                let provider = LocalModelProvider(configuration: settings.aiConfiguration)
+                let aiResult = try await provider.makeActionPlan(
+                    for: commandText,
+                    context: currentAICommandContext()
+                )
+                aiBackend = aiResult.backend
+                aiStatus = "Connected: \(aiResult.backend)"
+                parsedCommand = aiResult.plan.summary
+                refreshHUD()
+                stopSpeechForCommandExecution()
+                let aiExecution = await router.route(aiResult.plan, rawText: commandText)
+                if aiExecution.success || isUnknownIntent(intent) {
+                    result = aiExecution
+                    historyIntent = "AI: \(aiResult.plan.summary)"
+                    if aiExecution.success,
+                       let plannedIntent = contextIntent(from: aiResult.plan) {
+                        successfulContextIntent = plannedIntent
+                    }
+                } else {
+                    result = await router.route(intent, rawText: commandText)
+                    historyIntent = "AI fallback: \(intent.displayName)"
+                }
+            } catch {
+                aiBackend = ""
+                aiStatus = error.localizedDescription
+                stopSpeechForCommandExecution()
+                if isUnknownIntent(intent) {
+                    result = .failed("Local AI could not understand this command: \(error.localizedDescription)")
+                    historyIntent = intent.displayName
+                } else {
+                    result = await router.route(intent, rawText: commandText)
+                    historyIntent = "Local AI unavailable · fallback: \(intent.displayName)"
+                }
+            }
+        } else {
+            stopSpeechForCommandExecution()
+            result = await router.route(intent, rawText: commandText)
+            historyIntent = intent.displayName
+        }
         lastExecutedCommandText = normalizedCommand
         lastExecutedAt = Date()
+        if Task.isCancelled, alreadySpoken, result.message.isEmpty {
+            // A newer push-to-talk turn interrupted this one.
+            resetCommandBuffer()
+            return
+        }
         lastResult = result.message
         lastError = result.success ? "" : result.message
         hudState = result.success ? .success : .error
-        history.append(rawText: commandText, intent: intent, result: result)
+        history.append(rawText: commandText, intentDescription: historyIntent, result: result)
+        memory.record(
+            command: normalizedCommand,
+            intent: successfulContextIntent,
+            result: result,
+            activeApplication: activeApplicationForMemory
+        )
         refreshHUD()
+        if !alreadySpoken {
+            speakResult(result.message)
+        }
         resetCommandBuffer()
 
         if intent != .stop, wantsListening, !suppressCommandExecution {
+            // The local recorder keeps running across commands, so there is
+            // nothing to restart on that path.
+            if usesLocalSpeechService {
+                isListening = utteranceRecorder.isRunning
+                listeningLifecycle = .listening
+                hudState = .listening
+                lastResult = "Listening... say a command"
+                showListeningControl()
+                refreshHUD()
+                return
+            }
+            await waitForReplyToFinish()
+            guard wantsListening else { return }
             _ = await speechRecognizer.start()
             isListening = speechRecognizer.state.isListening
             if isListening {
@@ -826,6 +1417,16 @@ final class VoicePilotAppModel: ObservableObject {
                 wantsListening = false
                 failStartListening(speechRecognizer.lastStopReason.isEmpty ? "Speech recognizer did not restart after command." : speechRecognizer.lastStopReason)
             }
+        } else if intent != .stop {
+            listeningLifecycle = .idle
+            refreshHUD()
+        }
+    }
+
+    private func waitForReplyToFinish(timeout: TimeInterval = 30) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while replySpeaker.isSpeaking, Date() < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(150))
         }
     }
 
@@ -833,6 +1434,163 @@ final class VoicePilotAppModel: ObservableObject {
         guard normalizedCommand == lastExecutedCommandText,
               let lastExecutedAt else { return false }
         return Date().timeIntervalSince(lastExecutedAt) < 1.5
+    }
+
+    private func isImmediateIntent(_ intent: CommandIntent) -> Bool {
+        switch intent {
+        case .stop, .mediaControl, .browserTabs, .recallContext:
+            true
+        default:
+            false
+        }
+    }
+
+    /// Short, unambiguous commands run instantly instead of waiting for the
+    /// AI to look at the screen, which is what makes simple requests feel
+    /// faster than Siri.
+    private func isConfidentDirectCommand(_ intent: CommandIntent, text: String) -> Bool {
+        switch intent {
+        case .openApp, .scrollUp, .scrollDown, .shortcut, .mediaControl, .browserTabs, .windowControl, .playMedia, .stop:
+            break
+        default:
+            return false
+        }
+        let normalized = StringNormalizer.normalize(text)
+        let words = normalized.split(separator: " ")
+        guard words.count <= 6 else { return false }
+        let questionWords: Set<String> = [
+            "how", "what", "where", "why", "which", "who", "can", "should", "explain", "show",
+            "qanday", "qayer", "qayerda", "nima", "nega", "qaysi", "qanaqa", "tushuntir", "korsat", "ko'rsat",
+            "как", "что", "где", "почему", "какой"
+        ]
+        return !words.contains { questionWords.contains(String($0)) } && !text.contains("?")
+    }
+
+    private func isUnknownIntent(_ intent: CommandIntent) -> Bool {
+        if case .unknown = intent { return true }
+        return false
+    }
+
+    private func contextIntent(from plan: ActionPlan) -> CommandIntent? {
+        for step in plan.steps.reversed() {
+            switch step.kind {
+            case .openApp:
+                if let appName = AppAliasResolver.resolve(step.value) {
+                    return .openApp(appName: appName)
+                }
+            case .shortcut:
+                if let shortcut = ShortcutType.allCases.first(where: {
+                    $0.rawValue.caseInsensitiveCompare(step.value) == .orderedSame
+                }) {
+                    return .shortcut(shortcut)
+                }
+            case .typeText:
+                return .typeText(text: step.value)
+            case .search:
+                return .search(step.value)
+            case .click:
+                return .click(step.value)
+            case .clickElement:
+                continue
+            case .composeEmail:
+                if let draft = EmailComposer.decodeAIValue(step.value) {
+                    return .composeEmail(draft)
+                }
+            case .playMedia:
+                return .playMedia(step.value)
+            case .mediaControl:
+                if let command = MediaCommand(rawValue: step.value.lowercased()) {
+                    return .mediaControl(command)
+                }
+            case .browserTabs:
+                if let command = BrowserTabCommand(rawValue: step.value) {
+                    return .browserTabs(command)
+                }
+            case .windowControl:
+                if let command = WindowCommand(rawValue: step.value) {
+                    return .windowControl(command)
+                }
+            case .scroll:
+                return step.value.lowercased() == "up" ? .scrollUp : .scrollDown
+            case .stop:
+                return .stop
+            case .respond, .unsupported:
+                continue
+            }
+        }
+        return nil
+    }
+
+    private func stopSpeechForCommandExecution() {
+        // The local recorder is utterance-based and already idle while a
+        // command runs, so only Apple Speech needs stopping here.
+        guard !usesLocalSpeechService else { return }
+        if speechRecognizer.state.isListening
+            || speechRecognizer.recognitionTaskActive
+            || speechRecognizer.isAudioEngineRunning {
+            speechRecognizer.stop()
+        }
+    }
+
+    private func queuedCommandAfterProcessing() -> String? {
+        let queued = StringNormalizer.normalize(pendingSpeechCommand)
+        guard !queued.isEmpty, queued != activeProcessingTranscript else { return nil }
+        let prefix = activeProcessingTranscript + " "
+        let command = queued.hasPrefix(prefix)
+            ? String(queued.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            : queued
+        guard !command.isEmpty,
+              command != activeProcessingTranscript,
+              !shouldSkipDuplicateCommand(command) else { return nil }
+        return command
+    }
+
+    private func currentAICommandContext() -> AICommandContext? {
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let bundleIdentifier: String?
+        let appName: String
+        if let frontmost,
+           frontmost.bundleIdentifier != "com.voicepilot.mac",
+           frontmost.bundleIdentifier != "com.apple.systempreferences" {
+            bundleIdentifier = frontmost.bundleIdentifier
+            appName = frontmost.localizedName ?? "Unknown app"
+        } else {
+            let lastControlledApp = appLauncher.lastDiagnostics.displayName
+            if !lastControlledApp.isEmpty, lastControlledApp != "-" {
+                bundleIdentifier = appLauncher.lastDiagnostics.bundleIdentifier == "-"
+                    ? nil
+                    : appLauncher.lastDiagnostics.bundleIdentifier
+                appName = lastControlledApp
+            } else if !memory.snapshot.activeApplication.isEmpty {
+                appName = memory.snapshot.activeApplication
+                bundleIdentifier = NSWorkspace.shared.runningApplications.first(where: {
+                    $0.localizedName?.caseInsensitiveCompare(appName) == .orderedSame
+                })?.bundleIdentifier
+            } else {
+                return nil
+            }
+        }
+
+        memory.observe(activeApplication: appName)
+        let ui = uiContextProvider.snapshot(preferredBundleIdentifier: bundleIdentifier)
+        return AICommandContext(
+            activeApplication: appName,
+            visibleControls: ui.visibleControls,
+            cursorElement: ui.cursorElement,
+            lastSuccessfulAction: memory.snapshot.lastSuccessfulAction?.displayName ?? "none",
+            recentCommands: memory.contextSummary
+        )
+    }
+
+    private var activeApplicationForMemory: String {
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.bundleIdentifier != "com.voicepilot.mac",
+           frontmost.bundleIdentifier != "com.apple.systempreferences" {
+            return frontmost.localizedName ?? ""
+        }
+        let launched = appLauncher.lastDiagnostics.displayName
+        if !launched.isEmpty, launched != "-" { return launched }
+        return memory.snapshot.activeApplication
     }
 
     private func resetCommandBuffer() {
@@ -935,19 +1693,37 @@ final class VoicePilotAppModel: ObservableObject {
         isListening = speechRecognizer.state.isListening
     }
 
-    private func refreshHUD() {
-        guard settings.hudEnabled else { return }
-        hudWindow.show(
-            model: HUDViewModel(
-                state: hudState,
-                transcript: transcript,
-                parsedCommand: parsedCommand,
-                lastResult: lastResult
-            )
+    func refreshHUD() {
+        let viewModel = HUDViewModel(
+            state: hudState,
+            isListening: isListening,
+            isWakeWordListening: isWakeWordListening,
+            transcript: transcript,
+            parsedCommand: parsedCommand,
+            lastResult: lastResult
         )
+
+        if settings.hudEnabled {
+            hudWindow.show(
+                model: viewModel,
+                actions: NotchHUDActions(
+                    onToggleListening: { [weak self] in self?.toggleListening() },
+                    onOpenSettings: { [weak self] in self?.openSettingsWindow() },
+                    onHideHUD: { [weak self] in self?.hideHUD() }
+                )
+            )
+        }
+        if settings.cursorAssistantEnabled {
+            cursorAssistantWindow.show(model: viewModel)
+        }
     }
 
     private func syncHUDStateWithSpeech() {
+        guard !companionOwnsHUD else { return }
+        if isWakeWordListening, !wantsListening {
+            hudState = .idle
+            return
+        }
         switch speechRecognizer.state {
         case .idle:
             if wantsListening {

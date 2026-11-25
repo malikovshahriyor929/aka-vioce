@@ -26,7 +26,7 @@ struct AppIdentityDiagnostics {
         let executablePath = bundle.executablePath ?? ""
         let isAppBundle = bundle.bundleURL.pathExtension == "app"
         let stablePath = PermissionManager.stableInstalledAppPath
-        let isStableInstalledPath = bundlePath == stablePath
+        let isStableInstalledPath = PermissionManager.knownInstalledAppPaths.contains(bundlePath)
         let isBuildTemporaryPath = bundlePath.contains("/.build/")
         let isBuildApp = bundlePath.hasSuffix(".build/VoicePilotMac.app")
         let isRawExecutable = executablePath.contains("/.build/debug/VoicePilotMac") || executablePath.contains("/.build/release/VoicePilotMac")
@@ -40,6 +40,7 @@ struct AppIdentityDiagnostics {
         } else {
             runtimeMode = isXcode ? "Xcode/dev mode" : "Raw SwiftPM executable"
         }
+        let accessibilityTrusted = AXIsProcessTrusted()
 
         return AppIdentityDiagnostics(
             bundleIdentifier: bundle.bundleIdentifier ?? "nil",
@@ -53,8 +54,8 @@ struct AppIdentityDiagnostics {
             isPackagedBuildPath: isBuildApp,
             isRawSwiftPMExecutable: isRawExecutable,
             isLikelyXcodeDevMode: isXcode,
-            axTrusted: AXIsProcessTrusted(),
-            axTrustedWithOptionsNoPrompt: AXIsProcessTrustedWithOptions([:] as CFDictionary),
+            axTrusted: accessibilityTrusted,
+            axTrustedWithOptionsNoPrompt: accessibilityTrusted,
             packageBuildInfo: Self.packageBuildInfo(in: bundle),
             resetWarningDocumented: true,
             signingInfo: Self.codesignInfo(for: bundlePath)
@@ -64,7 +65,7 @@ struct AppIdentityDiagnostics {
     var accessibilityMismatchWarning: String {
         guard !axTrusted else { return "" }
         if !isStableInstalledPath {
-            return "Accessibility should be granted to \(PermissionManager.stableInstalledAppDisplayPath). Run Scripts/install_dev_app.sh and open the installed app."
+            return "Move VoicePilot Mac.app into /Applications, reopen it, then grant Accessibility to that installed copy."
         }
         return "If Accessibility is ON in System Settings but this remains false, click Refresh Permissions or restart the installed app."
     }
@@ -74,7 +75,7 @@ struct AppIdentityDiagnostics {
         if isStableInstalledPath {
             return "Turn ON VoicePilot Mac manually in Accessibility, then click Refresh Permissions."
         }
-        return "Run Scripts/install_dev_app.sh, open \(PermissionManager.stableInstalledAppDisplayPath), then enable that app in Accessibility."
+        return "Move VoicePilot Mac.app into /Applications, reopen it, then enable that app in Accessibility."
     }
 
     var accessibilityDeniedButPathCorrect: Bool {

@@ -12,8 +12,17 @@ struct ActionPlanStep: Codable, Equatable, Sendable {
         case shortcut
         case typeText
         case search
+        case click
+        /// Click a numbered element from the companion's screen snapshot.
+        case clickElement
+        case composeEmail
+        case playMedia
+        case mediaControl
+        case browserTabs
+        case windowControl
         case scroll
         case stop
+        case respond
         case unsupported
     }
 

@@ -7,6 +7,9 @@ enum NotchHUDTuning {
     static let fallbackNotchWidth: CGFloat = 182
     static let fallbackNotchHeight: CGFloat = 32
     static let podHeight: CGFloat = 32
+    static let expandedWidth: CGFloat = 480
+    static let expandedPodHeight: CGFloat = 184
+    static let windowHeight: CGFloat = 204
     static let podTopInset: CGFloat = 0
     static let leftSideWidth: CGFloat = 54
     static let rightSideWidth: CGFloat = 54
@@ -44,11 +47,12 @@ struct NotchHUDLayout: Equatable {
     let notchFrame: CGRect
 
     var windowFrame: CGRect {
-        CGRect(
-            x: screenFrame.minX,
-            y: podY,
-            width: screenFrame.width,
-            height: podHeight
+        let width = min(NotchHUDTuning.expandedWidth, screenFrame.width - 80)
+        return CGRect(
+            x: screenCenterX - width / 2,
+            y: screenTopY - NotchHUDTuning.windowHeight - NotchHUDTuning.podTopInset,
+            width: width,
+            height: NotchHUDTuning.windowHeight
         )
     }
 

@@ -2,8 +2,13 @@ import Foundation
 
 struct CommandExtractor {
     func extractLatestCommand(from transcript: String) -> String {
+        let original = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
         let text = StringNormalizer.normalize(transcript)
         guard !text.isEmpty else { return "" }
+
+        if looksLikeEmailCommand(text) {
+            return original
+        }
 
         if let command = firstOpenCommand(in: text) {
             return command
@@ -14,6 +19,12 @@ struct CommandExtractor {
         }
 
         return collapseRepeatedTokens(text)
+    }
+
+    private func looksLikeEmailCommand(_ text: String) -> Bool {
+        let emailWords = ["email", "e mail", "mail yoz", "xat yoz"]
+        let actionWords = ["compose", "write", "send", "new", "yoz", "yubor", "tayyorla"]
+        return emailWords.contains(where: text.contains) && actionWords.contains(where: text.contains)
     }
 
     private func firstOpenCommand(in text: String) -> String? {

@@ -1,8 +1,68 @@
 # VoicePilot Mac
 
-VoicePilot Mac is a native macOS menu bar utility for controlling common Mac actions with voice commands. Phase 1 is local and rule-based: no Ollama connection, no local model execution, no cloud API, no OCR, and no AccessibilityReader/click automation.
+VoicePilot Mac is a native macOS menu bar utility for local-first voice and computer control. It combines deterministic fast-path commands with Ollama planning, Accessibility-based semantic UI control, cursor actions, browser tabs, Spotify playback, email drafts, and optional Screen Recording/OCR fallback.
 
-## Current Phase 1 Features
+Installing a downloaded build? See [INSTALL.md](INSTALL.md). Setting up the AI brain? See [OLLAMA_SETUP.md](OLLAMA_SETUP.md).
+
+## Cursor Companion (Clicky-style)
+
+Hold **Control + Option**, ask about anything on your screen, then let go. VoicePilot:
+
+1. Records only while the keys are held (the buddy next to the cursor shows a live waveform). Pressing another key while holding the chord cancels, so ordinary Control-Option shortcuts still work.
+2. Transcribes with the local Uzbek service, falling back to Apple Speech if the service is down.
+3. Looks at the screen under the cursor: a screenshot, Vision OCR of every visible text line, and the frontmost app's accessibility controls, merged into a numbered list with exact positions.
+4. Asks the AI brain for a spoken reply, an element to point at, and optional actions.
+5. Speaks the reply (Uzbek through the local Uzbek voice, other languages through the best installed macOS voice), flies the buddy along an arc to the element it is talking about, and performs requested actions: click a visible element, type, open apps, search, Spotify, tabs, windows, and email drafts.
+
+Short unambiguous commands such as `open Safari` or `pause music` skip the AI and run instantly. Follow-up questions keep the last few exchanges as context. Pressing the hotkey again interrupts the current reply.
+
+**Brain options** (Settings → Companion):
+
+- **Ollama** (default): the main model (`gpt-oss:20b`) answers from the numbered element list VoicePilot reads itself (accessibility + OCR), so it points and clicks on exact positions; `qwen3.5:4b` (`ollama pull qwen3.5:4b`) looks at the screenshot only when the request is about the picture itself ("what's in this image?") or the screen exposes few controls. This split was chosen on the eval below: the text path scored higher and answered about twice as fast as the small vision model. If a configured model is retired, unpaid, or not installed, VoicePilot falls back to the best model installed on this Mac and Settings → Companion → AI models shows what is ready, with in-app downloads. VoicePilot opens the Ollama app itself if it is installed but not running.
+- **Claude** (Anthropic API): sharpest screen understanding. Paste an API key in Settings; it is stored in the macOS Keychain (or set `ANTHROPIC_API_KEY`). Screenshots and requests are then sent to Anthropic. Falls back to Ollama on failure.
+
+**Safety:** with Safety mode on, the companion never presses controls that send, buy, pay, delete, submit, or sign out; it points at them and asks you to click. Screen text is treated as content, never as instructions. Turn off "Let the companion click, type, and open things" to make it point-only.
+
+**Permissions:** Microphone, Speech Recognition (backup transcript), Accessibility (hotkey, reading controls, clicking), and Screen Recording (seeing the screen). Settings → Companion shows each one with a fix button and has a **Test companion** button that runs one real turn.
+
+**Answer checks** before anything reaches you: a reply that points at a number not on screen, answers in another language, or says it is doing something without the matching action is sent back to the model once with the problem; questions ("where…", "qayerda…", "где…") never trigger clicks; risky presses and password typing are removed even if the model insists; a reply naming a control in quotes is pointed at that control.
+
+**Uzbek voice service models** (in `local-ai-voice/models`): speech recognition `uzinfocom-edu-ai/asr-uz-fastconformer-large` in `stt/fastconformer`, voice `MuzaffarSharofitdinov/mms-tts-uzbek-girl-voice_cyrillic` in `tts/mms-uzbek`; the service also needs its default LLM in `llm/model.gguf` to start. VoicePilot waits while a first start downloads models instead of killing it, and preloads recognition and voice so the first question is not slow.
+
+**Measuring answer quality** — 31 realistic cases (browser, sign-in form, Finder, Settings, editor, music player, chat; Uzbek, English, Russian) score pointing, actions, reply language, safety and latency:
+
+```bash
+VOICEPILOT_LIVE_OLLAMA=1 VOICEPILOT_EVAL_MODELS="chain,gpt-oss:20b,qwen3.5:4b+image" swift test --filter CompanionEvalTests
+```
+
+`chain` is the app's real pipeline (currently 100% on every metric, ~2.9 s median). Reports are saved in `.build/companion-eval/`. Add `VOICEPILOT_EVAL_STRICT=1` to fail below the targets.
+
+Other live tests:
+
+```bash
+VOICEPILOT_LIVE_OLLAMA=1 swift test --filter CompanionLiveOllamaTests
+```
+
+```bash
+VOICEPILOT_LIVE_VOICE=1 swift test --filter CompanionVoiceLoopTests
+```
+
+The voice loop speaks Uzbek questions with the service's voice, recognises them, answers on a rendered screen, and speaks the reply.
+
+## Speech Recognition Engines
+
+VoicePilot can hear through either engine, selected in Settings -> Speech recognition:
+
+- **Local Uzbek service** (default): sends each utterance to the [local-ai-voice](../local-ai-voice) service on `127.0.0.1:8001`, which runs a Uzbek-specialised FastConformer model and answers in an Uzbek voice. Recognition stays on this Mac. Start the service first with `pnpm dev` in that project.
+- **Apple Speech**: needs no extra service, but mishears Uzbek badly.
+
+With the local engine, VoicePilot records an utterance, detects when you stop talking, transcribes it locally, runs the command through the same `CommandRouter`, and reads the result aloud through the Uzbek MMS voice. `Test voice service` in Settings checks the connection and speaks a confirmation.
+
+VoicePilot starts that service itself when `Start the voice service automatically` is on (the default) and stops it again on quit, so no terminal is involved. A service you started yourself is reused rather than duplicated, and left running when VoicePilot quits. Startup output goes to `~/Library/Logs/VoicePilotMac/voice-service.log`, which Settings quotes when a start fails.
+
+Embedding PyTorch, NeMo, and the models inside the app bundle is not practical (several GB, fragile to sign), so the backend is installed once on disk — see [INSTALL.md](INSTALL.md). If it is missing, the HUD says so; switch to Apple Speech to keep working without it.
+
+## Current Features
 
 - Native SwiftUI macOS menu bar app.
 - Notch-style floating HUD near the top center of the screen.
@@ -10,12 +70,12 @@ VoicePilot Mac is a native macOS menu bar utility for controlling common Mac act
 - Permission manager for microphone, speech recognition, accessibility, and screen recording status.
 - Proactive permission checks on launch and before listening/actions.
 - Apple Speech recognition foundation with live transcript updates.
-- Deterministic English and Uzbek-style command parser.
-- Basic actions: app launch, keyboard shortcuts, scroll, text typing, and search.
+- Hybrid English/Uzbek command routing: fast deterministic actions plus local Ollama and optional Ollama Cloud fallback.
+- App launch, browser search/tab control, keyboard shortcuts, scroll, typing, semantic click, Spotify playback, and email draft actions.
 - Manual command input in the menu bar and Diagnostics tab.
 - Diagnostics tab with runtime state, permission states, command logs, and real action test buttons.
 - In-memory command history.
-- Future AI interfaces only: `AIProvider`, `LocalModelProvider`, and `ActionPlan`.
+- Active-app, visible-control, tab, and cursor context for AI plans.
 
 ## Recommended Dev Workflow
 
@@ -49,14 +109,49 @@ SIGN_IDENTITY="VoicePilot Dev" Scripts/install_dev_app.sh
 
 Without `SIGN_IDENTITY`, the install script uses ad-hoc signing. That is okay for testing, but macOS may require re-enabling Accessibility or Screen Recording after rebuilds.
 
+## Production Distribution
+
+Direct distribution outside the Mac App Store requires an Apple Developer Program account, a `Developer ID Application` certificate, Hardened Runtime signing, and Apple notarization. Ad-hoc or self-signed builds are not production artifacts and their TCC permissions may reset after updates.
+
+Store a notarization credential once:
+
+```bash
+xcrun notarytool store-credentials VoicePilotNotary \
+  --apple-id "YOUR_APPLE_ID" \
+  --team-id "YOUR_TEAM_ID" \
+  --password "APP_SPECIFIC_PASSWORD"
+```
+
+Build a signed, notarized, stapled DMG:
+
+```bash
+SIGN_IDENTITY="Developer ID Application: Your Company (TEAMID)" \
+NOTARY_PROFILE="VoicePilotNotary" \
+APP_VERSION="1.0.0" \
+BUILD_NUMBER="1" \
+Scripts/build_release.sh
+```
+
+The artifact is written to `.build/distribution/`. The release script refuses ad-hoc/local certificates and refuses to skip notarization.
+
+### Beta Distribution Without A Developer ID
+
+Until an Apple Developer account is available, build an ad-hoc signed universal DMG and ZIP for testers:
+
+```bash
+APP_VERSION="1.0.0" BUILD_NUMBER="1" Scripts/build_release_unsigned.sh
+```
+
+This writes `VoicePilot-Mac-<version>.dmg` and `.zip` (arm64 + x86_64) with SHA-256 checksums to `.build/distribution/`. Gatekeeper blocks the first launch of these builds; testers must follow the approval steps in [INSTALL.md](INSTALL.md). Their TCC permission approvals may reset after each update. Do not publish these as production artifacts.
+
 ## Build And Package Internals
 
 ```bash
-swift build
-Scripts/package_app.sh
+swift build -c release
+CONFIGURATION=release Scripts/package_app.sh
 ```
 
-`Scripts/install_dev_app.sh` runs both commands, copies the app to `~/Applications/VoicePilot Mac.app`, signs the installed copy, verifies codesign, and prints the exact open command.
+`Scripts/install_dev_app.sh` is development-only. It copies the already-signed bundle to `~/Applications/VoicePilot Mac.app` without re-signing it. Use one stable local signing identity during development if you need TCC approvals to survive rebuilds.
 
 ## Permission Flow
 

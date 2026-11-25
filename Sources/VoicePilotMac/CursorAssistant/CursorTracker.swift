@@ -9,7 +9,7 @@ final class CursorTracker: ObservableObject {
 
     func start(_ onMove: @escaping @MainActor (CGPoint) -> Void) {
         stop()
-        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
                 self.point = NSEvent.mouseLocation
