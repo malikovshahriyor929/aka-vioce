@@ -202,8 +202,36 @@ final class AppLauncher: ObservableObject {
 
     func open(_ requestedName: String) async -> CommandResult {
         let normalized = StringNormalizer.normalize(requestedName)
-        let canonicalName = appAliases[normalized] ?? normalized
-        guard let target = targets[canonicalName] else {
+        var canonicalName = appAliases[normalized] ?? normalized
+        if targets[canonicalName] == nil {
+            // Uzbek case endings: "spotifyni", "telegram'ga".
+            for stem in PhoneticMatch.uzbekForms(normalized).dropFirst() {
+                if let alias = appAliases[stem] ?? (targets[stem] != nil ? stem : nil) {
+                    canonicalName = alias
+                    break
+                }
+            }
+        }
+        var resolvedTarget = targets[canonicalName]
+        if resolvedTarget == nil, let match = InstalledAppCatalog.shared.bestMatch(for: normalized) {
+            // Any installed app, even misheard ("spotfay" → Spotify).
+            let key = StringNormalizer.normalize(match.app.name)
+            if let known = targets[key] {
+                canonicalName = key
+                resolvedTarget = known
+            } else {
+                canonicalName = key
+                resolvedTarget = AppLaunchTarget(
+                    displayName: match.app.name,
+                    bundleIdentifier: Bundle(url: match.app.url)?.bundleIdentifier ?? "",
+                    fallbackPaths: [match.app.url.path]
+                )
+            }
+            if key != normalized {
+                log("matched \"\(requestedName)\" to installed app \(match.app.name) (score \(String(format: "%.2f", match.score)))")
+            }
+        }
+        guard let target = resolvedTarget else {
             return failUnknownApp(requestedName: requestedName, normalizedName: normalized)
         }
 
@@ -300,7 +328,8 @@ final class AppLauncher: ObservableObject {
         let launchResult = launch.runningApplication == nil
             ? "completion succeeded"
             : "completion succeeded: \(launch.runningApplication?.bundleIdentifier ?? target.bundleIdentifier)"
-        let success = isRunning || target.bundleIdentifier == "com.apple.finder"
+        // Without a bundle ID there is nothing to verify; a clean launch is success.
+        let success = isRunning || target.bundleIdentifier == "com.apple.finder" || target.bundleIdentifier.isEmpty
         let error = success ? "" : "launch completed but \(target.displayName) was not running after verification"
 
         updateDiagnostics(

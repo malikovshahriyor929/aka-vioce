@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // leave the voice service running with no app attached.
         MainActor.assumeIsolated {
             LocalVoiceServiceLauncher.shared.stop()
+            AudioDucker.restore()
         }
     }
 }

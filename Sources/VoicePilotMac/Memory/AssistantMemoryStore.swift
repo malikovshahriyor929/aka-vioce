@@ -32,6 +32,8 @@ struct RememberedAction: Codable, Equatable, Sendable {
         case click
         case playMedia
         case mediaControl
+        case volume
+        case assistant
         case browserTabs
         case windowControl
         case composeEmail
@@ -64,6 +66,10 @@ struct RememberedAction: Codable, Equatable, Sendable {
             self.init(kind: .playMedia, value: query)
         case .mediaControl(let command):
             self.init(kind: .mediaControl, value: command.rawValue)
+        case .volume(let value):
+            self.init(kind: .volume, value: value)
+        case .assistant(let action):
+            self.init(kind: .assistant, value: action.summary)
         case .browserTabs(let command):
             self.init(kind: .browserTabs, value: command.rawValue)
         case .windowControl(let command):
@@ -105,6 +111,10 @@ struct RememberedAction: Codable, Equatable, Sendable {
             .playMedia(value)
         case .mediaControl:
             MediaCommand(rawValue: value).map(CommandIntent.mediaControl)
+        case .volume:
+            .volume(value)
+        case .assistant:
+            nil
         case .browserTabs:
             BrowserTabCommand(rawValue: value).map(CommandIntent.browserTabs)
         case .windowControl:
@@ -122,8 +132,10 @@ struct RememberedAction: Codable, Equatable, Sendable {
 
     func domain(activeApplication: String) -> AssistantMemoryDomain {
         switch kind {
-        case .playMedia, .mediaControl:
+        case .playMedia, .mediaControl, .volume:
             return .spotify
+        case .assistant:
+            return .general
         case .search, .browserTabs:
             return .browser
         case .composeEmail:

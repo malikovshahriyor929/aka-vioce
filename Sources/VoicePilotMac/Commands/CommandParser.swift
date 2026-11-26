@@ -3,10 +3,33 @@ import Foundation
 struct CommandParser {
     private let extractor = CommandExtractor()
 
+    /// "can you open telegram please" → "open telegram", so polite requests
+    /// run as instantly as bare commands.
+    static func strippingPoliteness(_ text: String) -> String {
+        var value = text
+        let prefixes = [
+            "can you please ", "could you please ", "would you please ", "can you ", "could you ", "would you ", "will you ",
+            "please ", "hey ", "ok ", "okay ", "iltimos ", "можешь ", "пожалуйста "
+        ]
+        var changed = true
+        while changed {
+            changed = false
+            for prefix in prefixes where value.hasPrefix(prefix) {
+                value = String(value.dropFirst(prefix.count))
+                changed = true
+            }
+        }
+        for suffix in [" please", " for me", " iltimos", " пожалуйста"] where value.hasSuffix(suffix) {
+            value = String(value.dropLast(suffix.count))
+        }
+        return value.trimmingCharacters(in: .whitespaces)
+    }
+
     func parse(_ rawText: String, context: CommandParsingContext? = nil) -> CommandIntent {
         let extracted = extractor.extractLatestCommand(from: rawText)
         var text = StringNormalizer.normalize(extracted.isEmpty ? rawText : extracted)
         text = removingWakeWordPrefix(from: text)
+        text = Self.strippingPoliteness(text)
         guard !text.isEmpty else { return .unknown(rawText) }
 
         if [
@@ -53,6 +76,14 @@ struct CommandParser {
             return .click(ordinalTarget)
         }
 
+        if let action = AssistantParser.parse(rawText) {
+            return .assistant(action)
+        }
+
+        if let volume = VolumeController.parse(text) {
+            return .volume(volume)
+        }
+
         if let appName = parseOpenApp(text) {
             return .openApp(appName: appName)
         }
@@ -93,8 +124,8 @@ struct CommandParser {
     }
 
     private func parseOpenApp(_ text: String) -> String? {
-        if let appName = AppAliasResolver.resolve(text),
-           AppAliasResolver.knownAliases.contains(text) {
+        if AppAliasResolver.knownAliases.contains(text),
+           let appName = AppAliasResolver.resolve(text) {
             return appName
         }
 
@@ -104,6 +135,13 @@ struct CommandParser {
 
         if let target = text.removingSuffix(" och") {
             return AppAliasResolver.resolve(target)
+        }
+
+        // Other ways to say "open" in Uzbek: "spotifyni ochib ber", "telegramni ishga tushir".
+        for ending in [" ochib ber", " ochib bering", " ochibber", " ochgin", " oching", " ochchi", " ochvor", " ni ishga tushir", " ishga tushir"] {
+            if let target = text.removingSuffix(ending), !target.isEmpty {
+                return AppAliasResolver.resolve(target)
+            }
         }
 
         return nil

@@ -153,6 +153,29 @@ final class ModelHealthMonitor: ObservableObject {
 
     /// Loads the main model into memory with the same context size the
     /// companion uses, so Ollama does not reload it on the first question.
+    /// On a talk-key press: if another model pushed the main one out of
+    /// memory, start loading it now, while the user is still talking.
+    func keepWarm(settings: AppSettings) {
+        let endpoint = settings.ollamaEndpoint
+        Task { [weak self] in
+            guard let self else { return }
+            let readyLocal = self.statuses.filter { $0.isLocal && $0.state == .ready }
+            guard let model = (readyLocal.first(where: { $0.role == "Main (reads the screen)" }) ?? readyLocal.first)?.model else { return }
+            var trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            while trimmed.hasSuffix("/") { trimmed.removeLast() }
+            guard let url = URL(string: trimmed + "/api/ps") else { return }
+            var request = URLRequest(url: url, timeoutInterval: 1.5)
+            request.httpMethod = "GET"
+            struct Loaded: Decodable { struct Model: Decodable { let name: String }; let models: [Model] }
+            let loaded = (try? await URLSession.shared.data(for: request))
+                .flatMap { try? JSONDecoder().decode(Loaded.self, from: $0.0) }?.models.map(\.name) ?? []
+            if !loaded.contains(model) {
+                SpeechLogStore.shared.append("Main model \(model) was not loaded; warming it up while you talk")
+                self.preload(settings: settings, force: true)
+            }
+        }
+    }
+
     func preload(settings: AppSettings, force: Bool = false) {
         // The main model answers most turns (vision leads only for visual
         // questions), so it is the one worth keeping warm.
@@ -161,20 +184,29 @@ final class ModelHealthMonitor: ObservableObject {
         guard let model, force || preloadedModel != model else { return }
         preloadedModel = model
         let endpoint = settings.ollamaEndpoint
+        // Load the model and read the (long, unchanging) system prompt once,
+        // so Ollama's prompt cache makes the first real question fast too.
+        let system = CompanionPrompt.system(installedApps: CompanionPrompt.installedAppNames())
         Task.detached(priority: .utility) {
             var trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
             while trimmed.hasSuffix("/") { trimmed.removeLast() }
-            guard let url = URL(string: trimmed + "/api/generate") else { return }
+            guard let url = URL(string: trimmed + "/api/chat") else { return }
             var request = URLRequest(url: url)
             request.httpMethod = "POST"
             request.timeoutInterval = 180
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            var payload: [String: Any] = [
                 "model": model,
-                "keep_alive": "30m",
-                "options": ["num_ctx": OllamaCompanionBackend.localContextLength]
-            ])
+                "stream": false,
+                "keep_alive": "4h",
+                "messages": [["role": "system", "content": system], ["role": "user", "content": "Ready?"]],
+                "options": ["num_ctx": OllamaCompanionBackend.localContextLength, "num_predict": 1]
+            ]
+            if model.lowercased().hasPrefix("gpt-oss") { payload["think"] = "low" }
+            request.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+            let started = Date()
             _ = try? await URLSession.shared.data(for: request)
+            SpeechLogStore.shared.append(String(format: "Model warm-up (%@, system prompt cached) took %.1fs", model, Date().timeIntervalSince(started)))
         }
     }
 }

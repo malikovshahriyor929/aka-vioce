@@ -3,12 +3,22 @@ import Foundation
 import NaturalLanguage
 
 /// Reads companion replies aloud. Uzbek goes through the local Uzbek voice
-/// when that service answers; everything else, and Uzbek when the service is
-/// down, uses the best installed macOS voice for the reply's language.
+/// when that service answers; English uses a natural neural voice (Kokoro)
+/// when installed; everything else, and any voice that fails, uses the best
+/// installed macOS voice for the reply's language.
 @MainActor
 final class ReplySpeaker: NSObject {
     var onFinish: (() -> Void)?
     private(set) var isSpeaking = false
+    /// When the last reply stopped, and what it said, so hands-free listening
+    /// can drop VoicePilot's own voice coming back through the microphone.
+    private(set) var lastFinishedAt = Date.distantPast
+    private(set) var lastSpokenText = ""
+    /// Called when the reply starts to be heard (for timing).
+    var onStart: (() -> Void)?
+    /// Natural-voice audio being made for a reply that is about to be said.
+    private var prepared: (text: String, chunks: [Task<Data?, Never>])?
+    private var chunkContinuation: CheckedContinuation<Void, Never>?
     /// Voice the user picked per language prefix ("en", "ru"); missing or
     /// uninstalled means the best installed voice.
     var preferredVoices: [String: String] = [:]
@@ -30,11 +40,22 @@ final class ReplySpeaker: NSObject {
         stop()
         let clean = Self.speakable(text)
         guard !clean.isEmpty else { return }
+        lastSpokenText = clean
         generation &+= 1
         let generation = generation
         isSpeaking = true
 
         let language = SpokenLanguage.detect(clean)
+        if language == .english, let naturalVoice = naturalVoiceName() {
+            // Sentence by sentence: the first one plays while the rest are
+            // still being made. Audio prepared early for this text is reused.
+            let chunks = prepared?.text == clean ? prepared!.chunks : synthesisChunks(for: clean, voice: naturalVoice)
+            prepared = nil
+            Task { [weak self] in
+                await self?.playChunks(chunks, generation: generation, fallbackText: clean, language: language)
+            }
+            return
+        }
         guard language == .uzbek, let localService else {
             speakWithSystemVoice(clean, language: language)
             return
@@ -43,7 +64,7 @@ final class ReplySpeaker: NSObject {
             do {
                 let audio = try await localService.synthesize(clean)
                 guard let self, self.generation == generation, self.isSpeaking else { return }
-                self.play(audio, generation: generation, fallbackText: clean)
+                self.play(audio, generation: generation, fallbackText: clean, language: language)
             } catch {
                 guard let self, self.generation == generation, self.isSpeaking else { return }
                 self.speakWithSystemVoice(clean, language: language)
@@ -51,8 +72,93 @@ final class ReplySpeaker: NSObject {
         }
     }
 
+    /// The Kokoro voice for English replies: the one picked in Settings, or
+    /// the best one when "Automatic" is picked and natural voices are installed.
+    func naturalVoiceName() -> String? {
+        guard NaturalVoiceService.shared.isInstalled else { return nil }
+        let chosen = preferredVoices["en"] ?? ""
+        if chosen.isEmpty { return NaturalVoiceService.defaultVoice }
+        return NaturalVoiceService.voiceName(forOptionID: chosen)
+    }
+
+    /// Starts making the natural voice for `text` before it is spoken: the
+    /// reply is known before the rest of the AI's answer is written.
+    func prepare(_ text: String) {
+        let clean = Self.speakable(text)
+        guard !clean.isEmpty, SpokenLanguage.detect(clean) == .english, let voice = naturalVoiceName() else { return }
+        guard prepared?.text != clean else { return }
+        prepared = (clean, synthesisChunks(for: clean, voice: voice))
+    }
+
+    /// One synthesis task per sentence, each waiting for the one before so
+    /// the voice server makes them in order.
+    private func synthesisChunks(for text: String, voice: String) -> [Task<Data?, Never>] {
+        let speed = rateMultiplier
+        var previous: Task<Data?, Never>?
+        return Self.sentences(text).map { sentence in
+            let before = previous
+            let task = Task<Data?, Never> {
+                _ = await before?.value
+                return try? await NaturalVoiceService.shared.synthesize(sentence, voice: voice, speed: speed)
+            }
+            previous = task
+            return task
+        }
+    }
+
+    private func playChunks(_ chunks: [Task<Data?, Never>], generation: Int, fallbackText: String, language: SpokenLanguage) async {
+        for (index, chunk) in chunks.enumerated() {
+            let audio = await chunk.value
+            guard self.generation == generation, isSpeaking else { return }
+            guard let audio, let made = try? AVAudioPlayer(data: audio) else {
+                if index == 0 {
+                    SpeechLogStore.shared.append("Natural voice failed, using the system voice")
+                    speakWithSystemVoice(fallbackText, language: language)
+                    return
+                }
+                continue
+            }
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                chunkContinuation = continuation
+                let delegate = PlayerDelegate { [weak self] in
+                    Task { @MainActor in self?.resumeChunk() }
+                }
+                made.delegate = delegate
+                player = made
+                playerDelegate = delegate
+                if index == 0 { onStart?() }
+                if !made.play() { resumeChunk() }
+            }
+        }
+        guard self.generation == generation else { return }
+        finish()
+    }
+
+    private func resumeChunk() {
+        chunkContinuation?.resume()
+        chunkContinuation = nil
+    }
+
+    /// Splits a reply into sentences, keeping very short ones together so
+    /// the voice does not sound choppy.
+    nonisolated static func sentences(_ text: String) -> [String] {
+        let pieces = text.replacingOccurrences(of: #"([.!?])\s+"#, with: "$1\n", options: .regularExpression)
+            .split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        var merged: [String] = []
+        for piece in pieces {
+            if let last = merged.last, last.count < 25 {
+                merged[merged.count - 1] = last + " " + piece
+            } else {
+                merged.append(piece)
+            }
+        }
+        return merged.isEmpty ? [text] : merged
+    }
+
     func stop() {
         generation &+= 1
+        resumeChunk()
+        if isSpeaking { lastFinishedAt = Date() }
         isSpeaking = false
         currentUtterance = nil
         if synthesizer.isSpeaking {
@@ -63,9 +169,9 @@ final class ReplySpeaker: NSObject {
         playerDelegate = nil
     }
 
-    private func play(_ audio: Data, generation: Int, fallbackText: String) {
+    private func play(_ audio: Data, generation: Int, fallbackText: String, language: SpokenLanguage) {
         guard let made = try? AVAudioPlayer(data: audio) else {
-            speakWithSystemVoice(fallbackText, language: .uzbek)
+            speakWithSystemVoice(fallbackText, language: language)
             return
         }
         let delegate = PlayerDelegate { [weak self] in
@@ -77,8 +183,10 @@ final class ReplySpeaker: NSObject {
         made.delegate = delegate
         player = made
         playerDelegate = delegate
-        if !made.play() {
-            speakWithSystemVoice(fallbackText, language: .uzbek)
+        if made.play() {
+            onStart?()
+        } else {
+            speakWithSystemVoice(fallbackText, language: language)
         }
     }
 
@@ -88,6 +196,7 @@ final class ReplySpeaker: NSObject {
         utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, AVSpeechUtteranceDefaultSpeechRate * 1.04 * rateMultiplier)
         utterance.prefersAssistiveTechnologySettings = false
         currentUtterance = ObjectIdentifier(utterance)
+        onStart?()
         synthesizer.speak(utterance)
     }
 
@@ -100,6 +209,7 @@ final class ReplySpeaker: NSObject {
     private func finish() {
         guard isSpeaking else { return }
         isSpeaking = false
+        lastFinishedAt = Date()
         player = nil
         playerDelegate = nil
         onFinish?()
@@ -131,6 +241,20 @@ final class ReplySpeaker: NSObject {
         return options.first.flatMap { AVSpeechSynthesisVoice(identifier: $0.id) }
             ?? AVSpeechSynthesisVoice(language: language.preferredRegion)
             ?? AVSpeechSynthesisVoice(language: AVSpeechSynthesisVoice.currentLanguageCode())
+    }
+
+    /// Natural (Kokoro) English voices, shown above Apple's voices.
+    static func naturalVoiceOptions() -> [VoiceOption] {
+        guard NaturalVoiceService.shared.isInstalled else { return [] }
+        return NaturalVoiceService.voices.enumerated().map { index, voice in
+            VoiceOption(
+                id: voice.optionID,
+                name: voice.name,
+                language: voice.id.hasPrefix("b") ? "en-GB" : "en-US",
+                label: "\(voice.name) — Natural, \(voice.detail)",
+                score: 1_000 - index
+            )
+        }
     }
 
     struct VoiceOption: Identifiable, Hashable {
@@ -283,7 +407,9 @@ enum SpokenLanguage: Equatable, Sendable {
         ]
         var score = markers.reduce(0) { $0 + (lowered.contains($1) ? 1 : 0) }
         // o' and g' inside words (ko'rsat, bo'lim, to'g'ri) are distinctly Uzbek.
-        if lowered.range(of: #"\p{L}[og]'\p{L}|\s[og]'\p{L}"#, options: .regularExpression) != nil { score += 2 }
+        // At least two letters after the apostrophe, so English "song's" or
+        // "dog's" do not count.
+        if lowered.range(of: #"(\p{L}|\s)[og]'\p{L}{2,}"#, options: .regularExpression) != nil { score += 2 }
         let words = lowered.split(whereSeparator: { !$0.isLetter && $0 != "'" }).map(String.init)
         let strongWords: Set<String> = [
             "och", "yop", "qil", "qiling", "ber", "bos", "bosing", "uni", "buni", "shuni", "qayerda", "qayerdan",
@@ -291,7 +417,8 @@ enum SpokenLanguage: Equatable, Sendable {
         ]
         score += Set(words).intersection(strongWords).count
         // Present-continuous and progressive verb endings are unmistakable.
-        let verbEndings = ["yapman", "yapmiz", "yapsiz", "yapti", "moqda", "moqdaman", "ayapman"]
+        // …and so are first-person present/future forms: ochaman, bosaman, qilaman.
+        let verbEndings = ["yapman", "yapmiz", "yapsiz", "yapti", "moqda", "moqdaman", "ayapman", "aman", "ayman", "amiz"]
         let verbHits = words.filter { word in word.count >= 6 && verbEndings.contains { word.hasSuffix($0) } }.count
         score += verbHits
         // Agglutinative endings (-lar, -ning, -dagi, -gan, -ingiz…) stack up

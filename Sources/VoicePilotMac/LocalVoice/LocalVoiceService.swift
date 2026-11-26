@@ -61,7 +61,15 @@ struct LocalVoiceService {
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
         request.httpBody = body
 
-        let data = try await send(request)
+        let data: Data
+        do {
+            data = try await send(request)
+        } catch ServiceError.badStatus(_, let body)
+            where body.contains("EMPTY_TRANSCRIPTION") || (body.contains("STT_MODEL_NOT_FOUND") && body.contains("Whisper")) {
+            // The Uzbek model heard no words; in hybrid mode the service then
+            // tries Whisper, which may not be installed. Either way: silence.
+            throw ServiceError.emptyTranscript
+        }
         struct Response: Decodable { let text: String }
         guard let decoded = try? JSONDecoder().decode(Response.self, from: data) else {
             throw ServiceError.decodingFailed(String(data: data, encoding: .utf8)?.prefix(200).description ?? "")

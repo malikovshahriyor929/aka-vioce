@@ -20,6 +20,8 @@ final class SpeechRecognizer: ObservableObject {
     @Published private(set) var lastStopReason = "Never started"
 
     var onFinalTranscript: ((String) -> Void)?
+    /// The last few seconds the microphone heard, for the voice print.
+    let recentAudio = RecentAudio()
 
     private var recognizer: SFSpeechRecognizer?
     private var audioEngine: AVAudioEngine?
@@ -97,7 +99,8 @@ final class SpeechRecognizer: ObservableObject {
         log("Input format: \(format)")
         inputNode.removeTap(onBus: 0)
         log("Old input tap removed")
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.makeAudioTapHandler(request: request))
+        recentAudio.prepare(for: format)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.makeAudioTapHandler(request: request, recentAudio: recentAudio))
         log("New input tap installed")
 
         engine.prepare()
@@ -209,9 +212,10 @@ final class SpeechRecognizer: ObservableObject {
         SpeechLogStore.shared.append(message)
     }
 
-    private nonisolated static func makeAudioTapHandler(request: SFSpeechAudioBufferRecognitionRequest) -> AVAudioNodeTapBlock {
+    private nonisolated static func makeAudioTapHandler(request: SFSpeechAudioBufferRecognitionRequest, recentAudio: RecentAudio) -> AVAudioNodeTapBlock {
         { buffer, _ in
             request.append(buffer)
+            recentAudio.append(buffer)
         }
     }
 
@@ -254,5 +258,60 @@ final class SpeechRecognizer: ObservableObject {
 
         let fallback = SFSpeechRecognizer()
         return (fallback, fallback?.locale.identifier ?? "system-default")
+    }
+}
+
+/// A rolling window of what the microphone heard, kept as 16 kHz mono PCM so
+/// the voice print can check who said the last thing. Written from the
+/// realtime audio thread, read from the main actor.
+final class RecentAudio: @unchecked Sendable {
+    private static let sampleRate = 16_000
+    private static let capacity = sampleRate * 8
+
+    private let lock = NSLock()
+    private var samples: [Int16] = []
+    private var converter: AVAudioConverter?
+    private var targetFormat: AVAudioFormat?
+
+    func prepare(for format: AVAudioFormat) {
+        lock.lock()
+        defer { lock.unlock() }
+        samples.removeAll(keepingCapacity: true)
+        targetFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: Double(Self.sampleRate), channels: 1, interleaved: true)
+        converter = targetFormat.flatMap { AVAudioConverter(from: format, to: $0) }
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let converter, let targetFormat else { return }
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * targetFormat.sampleRate / buffer.format.sampleRate) + 1024
+        guard let output = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
+        var consumed = false
+        var error: NSError?
+        converter.convert(to: output, error: &error) { _, status in
+            if consumed {
+                status.pointee = .noDataNow
+                return nil
+            }
+            consumed = true
+            status.pointee = .haveData
+            return buffer
+        }
+        guard error == nil, let channel = output.int16ChannelData else { return }
+        samples.append(contentsOf: UnsafeBufferPointer(start: channel[0], count: Int(output.frameLength)))
+        if samples.count > Self.capacity {
+            samples.removeFirst(samples.count - Self.capacity)
+        }
+    }
+
+    /// The last `seconds` as a WAV file, or nil when there is too little.
+    func wav(lastSeconds seconds: Double) -> (data: Data, duration: TimeInterval)? {
+        lock.lock()
+        let count = min(samples.count, Int(seconds * Double(Self.sampleRate)))
+        let slice = Array(samples.suffix(count))
+        lock.unlock()
+        guard count >= Self.sampleRate / 2 else { return nil }
+        return (UtteranceRecorder.wavData(from: slice, sampleRate: Self.sampleRate), Double(count) / Double(Self.sampleRate))
     }
 }

@@ -38,6 +38,8 @@ extension VoicePilotAppModel {
         companionTurnTask = nil
         replySpeaker.stop()
         cursorAssistantWindow.clearPointing()
+        cursorAssistantWindow.clearDrawings()
+        endWalkthrough()
 
         permissions.refreshListeningPermissionsOnly()
         let microphone = permissions.snapshot.microphone
@@ -61,7 +63,13 @@ extension VoicePilotAppModel {
 
         suspendBackgroundListeningForPushToTalk()
         let speechGranted = permissions.snapshot.speech == .granted
-        let captureWAV = usesLocalSpeechService
+        // The voice print needs the recording too.
+        let captureWAV = usesLocalSpeechService || voicePrintActive
+        if !speechGranted, captureWAV, permissions.snapshot.speech == .notDetermined {
+            // Apple's English hearing fixes names in mixed Uzbek/English speech;
+            // ask once so the next turn has it.
+            Task { [weak self] in _ = await self?.permissions.requestSpeech() }
+        }
         if !speechGranted, !captureWAV {
             if permissions.snapshot.speech == .notDetermined {
                 Task { [weak self] in _ = await self?.permissions.requestSpeech() }
@@ -74,7 +82,10 @@ extension VoicePilotAppModel {
             try pushToTalkRecorder.start(
                 useAppleSpeech: speechGranted,
                 captureWAV: captureWAV,
-                localeIdentifier: pushToTalkLocaleIdentifier
+                localeIdentifier: pushToTalkLocaleIdentifier,
+                // Uzbek names and app names the English recognizer would mangle.
+                contextualStrings: Array(NameLexicon.shared.names.prefix(70)) + InstalledAppCatalog.shared.spokenNames,
+                namesModel: SpeechNamesModel.shared.configuration
             )
         } catch {
             lastError = error.localizedDescription
@@ -85,6 +96,14 @@ extension VoicePilotAppModel {
         }
 
         isPushToTalkActive = true
+        // Read the screen now, while the user talks.
+        let collector = screenCollector
+        let includeImage = settings.companionSendsScreenshot
+        prefetchedSnapshot = (Task { await collector.collect(includeImage: includeImage) }, Date(), NSEvent.mouseLocation)
+        // Like Siri: turn the Mac's sound down while the user talks.
+        AudioDucker.duck()
+        // If the model was unloaded, start loading it while the user talks.
+        modelHealth.keepWarm(settings: settings)
         transcript = ""
         parsedCommand = ""
         lastResult = ""
@@ -102,10 +121,13 @@ extension VoicePilotAppModel {
         guard isPushToTalkActive else { return }
         isPushToTalkActive = false
         cursorAssistantWindow.setAudioLevel(0)
+        let dictation = listeningHotkey.lastChordWasDictation
+        turnReleasedAt = Date()
         companionTurnTask = Task { [weak self] in
             guard let self else { return }
-            let capture = await self.pushToTalkRecorder.finish()
-            await self.processPushToTalk(capture)
+            let capture = await self.pushToTalkRecorder.finish(finalWait: self.usesLocalSpeechService ? 1.6 : 0.6)
+            AudioDucker.restore()
+            await self.processPushToTalk(capture, dictation: dictation)
             if !Task.isCancelled {
                 self.companionTurnTask = nil
                 self.companionTurnDidEnd()
@@ -117,6 +139,9 @@ extension VoicePilotAppModel {
         guard isPushToTalkActive else { return }
         isPushToTalkActive = false
         pushToTalkRecorder.cancel()
+        AudioDucker.restore()
+        prefetchedSnapshot?.task.cancel()
+        prefetchedSnapshot = nil
         cursorAssistantWindow.setAudioLevel(0)
         transcript = ""
         lastResult = ""
@@ -130,7 +155,7 @@ extension VoicePilotAppModel {
         Locale.current.language.languageCode?.identifier == "ru" ? "ru_RU" : "en_US"
     }
 
-    private func processPushToTalk(_ capture: PushToTalkRecorder.Capture) async {
+    private func processPushToTalk(_ capture: PushToTalkRecorder.Capture, dictation: Bool = false) async {
         SpeechLogStore.shared.append("Push-to-talk ended after \(String(format: "%.1f", capture.duration))s, peak \(String(format: "%.2f", capture.peakLevel)), apple: \(capture.appleTranscript)")
         let heardNothing = capture.appleTranscript.isEmpty && capture.peakLevel < 0.2
         if capture.duration < 0.35 || heardNothing {
@@ -146,20 +171,51 @@ extension VoicePilotAppModel {
         lastResult = "Listening back..."
         refreshHUD()
 
-        var text = capture.appleTranscript
+        guard await soundsLikeUser(capture.wav, duration: capture.duration, source: "push-to-talk") else {
+            transcript = ""
+            lastResult = "That didn't sound like you, so I ignored it. Re-record your voice print in Settings if this is wrong."
+            hudState = .warning
+            refreshHUD()
+            return
+        }
+
+        var localText: String?
         var localServiceStarting = false
         if usesLocalSpeechService, let wav = capture.wav {
             do {
-                text = try await localVoiceService.transcribe(wav: wav)
-                SpeechLogStore.shared.append("Push-to-talk local transcript: \(text)")
+                let heard = try await localVoiceService.transcribe(wav: wav)
+                localText = heard
+                SpeechLogStore.shared.append("Push-to-talk local transcript: \(heard)")
             } catch {
                 localServiceStarting = voiceServiceLauncher.isStarting
-                SpeechLogStore.shared.append("Push-to-talk local STT failed, using Apple transcript: \(error.localizedDescription)")
+                let detail = error.localizedDescription
+                // In hybrid mode an empty Uzbek result falls through to Whisper,
+                // which may not be installed: that still means "no words".
+                var heardNothing = detail.contains("EMPTY_TRANSCRIPTION")
+                    || (detail.contains("STT_MODEL_NOT_FOUND") && detail.contains("Whisper"))
+                if case LocalVoiceService.ServiceError.emptyTranscript = error { heardNothing = true }
+                SpeechLogStore.shared.append(heardNothing
+                    ? "Push-to-talk: the Uzbek recognizer heard no words"
+                    : "Push-to-talk local STT failed, using Apple transcript: \(detail)")
             }
         }
         guard !Task.isCancelled else { return }
 
-        text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Mixed Uzbek/English speech: keep the Uzbek sentence, borrow the
+        // English spelling of names ("spotfayni och" → "Spotify'ni och").
+        let fused = SpeechFusion.fuse(local: localText, apple: capture.appleTranscript, appleConfidence: capture.appleConfidence)
+        if let localText, !capture.appleTranscript.isEmpty {
+            let fixes = fused.corrections.isEmpty ? "" : " · fixed " + fused.corrections.joined(separator: ", ")
+            SpeechLogStore.shared.append("Push-to-talk heard: uzbek \"\(localText)\" · english \"\(capture.appleTranscript)\" (confidence \(String(format: "%.2f", capture.appleConfidence))) → \(fused.source): \"\(fused.text)\"\(fixes)")
+        }
+        var text = fused.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Uzbek names the English recognizer misheard ("Dylan Oza" → "Dilnoza").
+        let named = NameCorrector.correct(text, names: NameLexicon.shared.names, hint: capture.namesTranscript)
+        if !named.fixes.isEmpty || !capture.namesTranscript.isEmpty {
+            SpeechLogStore.shared.append("Names: heard \"\(text)\" · names model \"\(capture.namesTranscript)\"\(named.fixes.isEmpty ? "" : " · fixed " + named.fixes.joined(separator: ", "))")
+        }
+        text = named.text
+        companionAlternateHearing = fused.alternate.map { (text: text, alternate: $0) }
         guard !text.isEmpty else {
             transcript = ""
             if localServiceStarting {
@@ -175,6 +231,16 @@ extension VoicePilotAppModel {
         }
         transcript = text
         refreshHUD()
+        if dictation {
+            // Control + Option + Shift: type what was said, no AI involved.
+            SpeechLogStore.shared.append("Dictation: typing \(text.count) characters")
+            let result = await router.route(.typeText(text: text), rawText: text)
+            transcript = ""
+            lastResult = result.success ? "Typed: \(text)" : result.message
+            hudState = result.success ? .success : .error
+            refreshHUD()
+            return
+        }
         await handleFinalTranscript(text, isCompleteUtterance: true)
     }
 
@@ -223,6 +289,8 @@ extension VoicePilotAppModel {
                     lastResult = "On it..."
                     refreshHUD()
                     let execution = await executeCompanionSteps(pending.steps, snapshot: pending.snapshot)
+                    appendCompanionConversation(user: text, assistant: "Confirmed.")
+                    recordCompanionOutcome(execution.result)
                     return CompanionTurnOutcome(
                         result: execution.result.success ? .ok(CompanionPhrases.done(for: text)) : execution.result,
                         historyIntent: "Companion: confirmed plan",
@@ -236,28 +304,56 @@ extension VoicePilotAppModel {
             }
         }
 
+        let turnStarted = Date()
         hudState = .processing
         lastResult = "Looking at your screen..."
         refreshHUD()
         permissions.refresh()
-        let snapshot = await screenCollector.collect(includeImage: settings.companionSendsScreenshot)
+        let snapshot = await currentSnapshot()
+        let screenSeconds = Date().timeIntervalSince(turnStarted)
+        NameLexicon.shared.noteScreen(snapshot)
+        DebugBridge.saveSnapshot(snapshot, request: text)
         lastCompanionSnapshotSummary = "\(snapshot.elements.count) elements · screenshot \(snapshot.imageJPEG == nil ? "no" : "yes") · \(snapshot.activeApplication.isEmpty ? "unknown app" : snapshot.activeApplication)"
         guard !Task.isCancelled else { return cancelledOutcome() }
 
-        let request = CompanionTurnRequest(
+        var request = CompanionTurnRequest(
             transcript: text,
             snapshot: snapshot,
             history: activeCompanionConversation(),
             recentActions: memory.contextSummary,
             allowActions: settings.companionAllowsActions
         )
+        if let hearing = companionAlternateHearing,
+           StringNormalizer.normalize(hearing.text) == StringNormalizer.normalize(text) {
+            request.alternateHearing = hearing.alternate
+        }
+        companionAlternateHearing = nil
+        request.installedApps = CompanionPrompt.installedAppNames()
+        if settings.spokenRepliesEnabled {
+            // Start making the voice as soon as the reply is written.
+            request.onEarlyReply = { [weak self] reply in
+                Task { @MainActor in self?.replySpeaker.prepare(reply) }
+            }
+        }
+        if settings.companionLanguage == .english {
+            request.language = .english
+        }
         lastResult = "Thinking..."
         refreshHUD()
 
         let brain = CompanionBrain(configuration: settings.companionConfiguration(includeClaudeKey: true))
         let response: CompanionResponse
         do {
-            response = try await brain.respond(to: request)
+            if let knowledge = CompanionPhrases.knowledgeStep(for: text) {
+                // "Research …", "summarize this page": no planning needed.
+                response = CompanionResponse(
+                    reply: CompanionPhrases.knowledgeFiller(for: text, research: knowledge.kind == .research),
+                    pointElement: -1, pointX: -1, pointY: -1, pointLabel: "",
+                    steps: [knowledge], requiresConfirmation: false, backend: "direct"
+                )
+            } else {
+                response = try await brain.respond(to: request)
+            }
         } catch is CancellationError {
             return cancelledOutcome()
         } catch {
@@ -282,22 +378,71 @@ extension VoicePilotAppModel {
         aiBackend = response.backend
         aiStatus = "Connected: \(response.backend)"
         companionStatus = "Answered with \(response.backend)"
-        SpeechLogStore.shared.append("Companion [\(response.backend)] reply: \(response.reply) point: \(response.pointElement) (\(response.pointX),\(response.pointY)) steps: \(response.steps.map { "\($0.kind.rawValue)=\($0.value)" })")
+        let timing = String(format: "%.1fs, screen %.1fs", Date().timeIntervalSince(turnStarted), screenSeconds)
+        SpeechLogStore.shared.append("Companion [\(response.backend)] (\(timing)) reply: \(response.reply) point: \(response.pointElement) (\(response.pointX),\(response.pointY)) steps: \(response.steps.map { "\($0.kind.rawValue)=\($0.value)" })")
 
-        let reply = response.reply.isEmpty ? CompanionPhrases.done(for: text) : response.reply
+        var reply = response.reply.isEmpty ? CompanionPhrases.done(for: text) : response.reply
+        if snapshot.elements.isEmpty, snapshot.imageJPEG == nil, !screenBlindNoticeGiven {
+            // After an update macOS can drop Screen Recording and Accessibility.
+            screenBlindNoticeGiven = true
+            SpeechLogStore.shared.append("Companion could not see the screen: Screen Recording / Accessibility missing")
+            reply += " I can't see your screen right now: allow Screen Recording and Accessibility for VoicePilot in System Settings."
+        }
+        // Say the name the way the step spells it: "Spotini ochyapman" →
+        // "Spotify'ni ochyapman".
+        let namedValues = response.steps.filter { $0.kind == .openApp || $0.kind == .playMedia }.map(\.value)
+        if !namedValues.isEmpty {
+            reply = SpeechFusion.borrowNames(into: reply, from: namedValues.joined(separator: " , "), knownNames: namedValues).text
+        }
+        // "It didn't play, fix it": repeat what failed in the last few
+        // minutes instead of telling the user to do it by hand.
+        var retrySteps: [ActionPlanStep] = []
+        if response.steps.isEmpty, settings.companionAllowsActions, CompanionPhrases.asksToRetry(text),
+           let failed = lastFailedSteps, Date().timeIntervalSince(failed.at) < 300 {
+            retrySteps = failed.steps
+            reply = CompanionPhrases.retrying(for: text)
+            SpeechLogStore.shared.append("Retrying the steps that failed: \(retrySteps.map { "\($0.kind.rawValue)=\($0.value)" })")
+        }
+        // Typing a message is fine; sending it is the user's call.
+        let sendCheck = CompanionPhrases.holdBackSend(response.steps, app: snapshot.activeApplication, request: text, safetyMode: settings.safetyModeEnabled)
+        if sendCheck.held != nil, retrySteps.isEmpty {
+            reply = CompanionPhrases.typedAskToSend(for: text)
+        }
         transcript = ""
         lastResult = reply
         hudState = .success
         refreshHUD()
         let pointed = pointBuddy(for: response, snapshot: snapshot, reply: reply)
-        speakReply(reply)
+        // Timers, reminders, the calendar and files answer with real data
+        // ("You have 3 events today: …"), so that result is what gets said.
+        let assistantSteps = response.steps.contains { [.timer, .reminder, .calendar, .findFile].contains($0.kind) }
+        // Explaining and researching take a few seconds: say the short
+        // reply now, the real answer when it is ready.
+        let knowledgeSteps = response.steps.contains { $0.kind == .explain || $0.kind == .research }
+        if !assistantSteps {
+            speakReply(reply)
+        }
         appendCompanionConversation(user: text, assistant: reply)
 
-        let steps = settings.companionAllowsActions ? response.steps : []
+        var steps = settings.companionAllowsActions ? (retrySteps.isEmpty ? sendCheck.now : retrySteps) : []
+        if steps.isEmpty, settings.companionAllowsActions, !request.isInformationQuestion,
+           CompanionAnswerCheck.claimsAction(reply), CompanionPhrases.mentionsOpening(reply),
+           let app = InstalledAppCatalog.shared.mentionedApp(in: reply)
+            ?? InstalledAppCatalog.shared.mentionedApp(in: text + " " + (request.alternateHearing ?? "")) {
+            // The model said it would open an app but forgot the step.
+            steps = [ActionPlanStep(kind: .openApp, value: app.name)]
+            SpeechLogStore.shared.append("Companion promised to open \(app.name) without a step; opening it")
+        }
         guard !steps.isEmpty else {
+            if request.isInformationQuestion, pointed, !response.goalDone || CompanionAnswerCheck.isHowTo(text) {
+                // A how-to with more clicks to come: show the next one after
+                // the user clicks this one.
+                startWalkthrough(goal: text, firstStep: reply, language: request.language)
+            }
             return CompanionTurnOutcome(result: .ok(reply), historyIntent: "Companion: \(reply)", contextIntent: nil, spoken: true)
         }
         if response.requiresConfirmation {
+            recordCompanionOutcome(.ok("waiting for the user to confirm"))
             pendingCompanionPlan = PendingCompanionPlan(steps: steps, snapshot: snapshot, expires: Date().addingTimeInterval(90))
             return CompanionTurnOutcome(result: .ok(reply), historyIntent: "Companion: waiting for confirmation", contextIntent: nil, spoken: true)
         }
@@ -307,10 +452,272 @@ extension VoicePilotAppModel {
             try? await Task.sleep(for: .milliseconds(650))
         }
         let execution = await executeCompanionSteps(steps, snapshot: snapshot)
+        recordCompanionOutcome(execution.result)
+        lastFailedSteps = execution.result.success ? nil : (steps, Date())
+        if execution.result.success, assistantSteps || knowledgeSteps {
+            let said = execution.result.message
+            lastResult = said
+            refreshHUD()
+            speakReply(said)
+            return CompanionTurnOutcome(result: .ok(said), historyIntent: "Companion: \(steps.map(\.kind.rawValue).joined(separator: ", "))", contextIntent: execution.contextIntent, spoken: true)
+        }
+        if execution.result.success, let held = sendCheck.held, retrySteps.isEmpty {
+            pendingCompanionPlan = PendingCompanionPlan(steps: held, snapshot: snapshot, expires: Date().addingTimeInterval(90))
+            recordCompanionOutcome(.ok("typed the message; waiting for the user to say send"))
+            return CompanionTurnOutcome(result: .ok(reply), historyIntent: "Companion: typed, asked to send", contextIntent: execution.contextIntent, spoken: true)
+        }
+        if execution.result.success, !response.goalDone, retrySteps.isEmpty {
+            // More to do on a screen the model has not seen yet: keep going.
+            let done = steps.map { Self.describe($0, in: snapshot) + " → " + execution.result.message }
+            return await drive(goal: text, language: request.language, progress: done, firstContext: execution.contextIntent)
+        }
         if execution.result.success {
             return CompanionTurnOutcome(result: .ok(reply), historyIntent: "Companion: \(steps.map(\.kind.rawValue).joined(separator: ", "))", contextIntent: execution.contextIntent, spoken: true)
         }
         return CompanionTurnOutcome(result: execution.result, historyIntent: "Companion: action failed", contextIntent: nil, spoken: false)
+    }
+
+    /// The screen as read while the user talked, if it still fits: recent,
+    /// and the pointer has not moved to something else ("what is this?").
+    private func currentSnapshot() async -> ScreenSnapshot {
+        if let prefetched = prefetchedSnapshot {
+            prefetchedSnapshot = nil
+            let mouse = NSEvent.mouseLocation
+            let moved = hypot(mouse.x - prefetched.cursor.x, mouse.y - prefetched.cursor.y)
+            if Date().timeIntervalSince(prefetched.at) < 20, moved < 60 {
+                return await prefetched.task.value
+            }
+            prefetched.task.cancel()
+        }
+        return await screenCollector.collect(includeImage: settings.companionSendsScreenshot)
+    }
+
+    // MARK: - Explain and research
+
+    private var knowledgeLanguage: (String) -> SpokenLanguage {
+        { [settings] text in settings.companionLanguage == .english ? .english : SpokenLanguage.detect(text) }
+    }
+
+    private func explainScreen(question: String, snapshot: ScreenSnapshot) async -> CommandResult {
+        hudState = .processing
+        lastResult = "Reading what's on your screen…"
+        refreshHUD()
+        let asked = question.isEmpty ? "Explain what is on my screen." : question
+        guard let answer = await KnowledgeAssistant.explain(
+            question: asked, snapshot: snapshot, language: knowledgeLanguage(asked),
+            configuration: settings.companionConfiguration(includeClaudeKey: false)
+        ) else {
+            return .failed("I couldn't read enough on the screen to explain it.")
+        }
+        answerCard.show(answer)
+        recordKnowledge(answer)
+        return .ok(answer.spoken)
+    }
+
+    private func research(_ query: String) async -> CommandResult {
+        hudState = .processing
+        lastResult = "Researching…"
+        refreshHUD()
+        guard let answer = await KnowledgeAssistant.research(
+            query: query, language: knowledgeLanguage(query),
+            configuration: settings.companionConfiguration(includeClaudeKey: false)
+        ) else {
+            return .failed("I couldn't find anything useful on the web about that.")
+        }
+        SpeechLogStore.shared.append("Research \"\(query)\": \(answer.sources.count) sources (\(answer.sources.map { $0.url.host ?? "" }.joined(separator: ", ")))")
+        answerCard.show(answer)
+        recordKnowledge(answer)
+        return .ok(answer.spoken)
+    }
+
+    /// Follow-ups ("what about the price?") need what was found.
+    private func recordKnowledge(_ answer: KnowledgeAnswer) {
+        guard !companionConversation.isEmpty else { return }
+        let summary = String(answer.body.prefix(500))
+        companionConversation[companionConversation.count - 1].assistant += "\n" + summary
+    }
+
+    // MARK: - Drive: multi-step tasks
+
+    /// Keeps working on a task across screens: look, act, look again, until
+    /// the model says it is done (or 7 rounds, or the user presses Escape).
+    private func drive(goal: String, language: SpokenLanguage?, progress initial: [String], firstContext: CommandIntent?) async -> CompanionTurnOutcome {
+        var progress = initial
+        var contextIntent = firstContext
+        driveCancelled = false
+        startDriveEscapeMonitor()
+        defer { stopDriveEscapeMonitor() }
+        let brain = CompanionBrain(configuration: settings.companionConfiguration(includeClaudeKey: true))
+        SpeechLogStore.shared.append("Drive started: \(goal)")
+
+        for round in 2...7 {
+            if Task.isCancelled { return cancelledOutcome() }
+            guard !driveCancelled else {
+                SpeechLogStore.shared.append("Drive stopped by the user")
+                speakReply(CompanionPhrases.stopped(for: goal))
+                return CompanionTurnOutcome(result: .ok("Stopped."), historyIntent: "Companion: drive stopped", contextIntent: contextIntent, spoken: true)
+            }
+            hudState = .processing
+            lastResult = "Working on it… (step \(round), Esc to stop)"
+            refreshHUD()
+            // Let the app open or the page load before looking again.
+            try? await Task.sleep(for: .milliseconds(round == 2 ? 1_300 : 800))
+            let snapshot = await screenCollector.collect(includeImage: settings.companionSendsScreenshot)
+            DebugBridge.saveSnapshot(snapshot, request: "drive round \(round): \(goal)")
+            var request = CompanionTurnRequest(
+                transcript: goal,
+                snapshot: snapshot,
+                history: activeCompanionConversation(),
+                recentActions: memory.contextSummary,
+                allowActions: true
+            )
+            request.installedApps = CompanionPrompt.installedAppNames()
+            if let language { request.language = language }
+            request.driveProgress = progress
+
+            let response: CompanionResponse
+            do {
+                response = try await brain.respond(to: request)
+            } catch {
+                guard !Task.isCancelled else { return cancelledOutcome() }
+                SpeechLogStore.shared.append("Drive: brain failed: \(error.localizedDescription)")
+                return CompanionTurnOutcome(result: .failed("I got partway and lost the AI: \(error.localizedDescription)"), historyIntent: "Companion: drive failed", contextIntent: contextIntent, spoken: false)
+            }
+            SpeechLogStore.shared.append("Drive round \(round) [\(response.backend)]: \(response.reply) steps: \(response.steps.map { "\($0.kind.rawValue)=\($0.value)" }) done: \(response.goalDone)")
+            guard !Task.isCancelled, !driveCancelled else { continue }
+
+            let sendCheck = CompanionPhrases.holdBackSend(response.steps, app: snapshot.activeApplication, request: goal, safetyMode: settings.safetyModeEnabled)
+            let steps = settings.companionAllowsActions ? sendCheck.now : []
+            if steps.isEmpty || response.requiresConfirmation {
+                if response.requiresConfirmation, !steps.isEmpty {
+                    pendingCompanionPlan = PendingCompanionPlan(steps: steps, snapshot: snapshot, expires: Date().addingTimeInterval(90))
+                }
+                return finishDrive(reply: response.reply, goal: goal, progress: progress, contextIntent: contextIntent)
+            }
+            if pointBuddy(for: response, snapshot: snapshot, reply: response.reply) {
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+            let execution = await executeCompanionSteps(steps, snapshot: snapshot)
+            progress += steps.map { Self.describe($0, in: snapshot) + " → " + execution.result.message }
+            if let intent = execution.contextIntent { contextIntent = intent }
+            guard execution.result.success else {
+                recordCompanionOutcome(execution.result)
+                lastFailedSteps = (steps, Date())
+                return CompanionTurnOutcome(result: execution.result, historyIntent: "Companion: drive step failed", contextIntent: contextIntent, spoken: false)
+            }
+            if let held = sendCheck.held {
+                pendingCompanionPlan = PendingCompanionPlan(steps: held, snapshot: snapshot, expires: Date().addingTimeInterval(90))
+                return finishDrive(reply: CompanionPhrases.typedAskToSend(for: goal), goal: goal, progress: progress, contextIntent: contextIntent)
+            }
+            if response.goalDone {
+                return finishDrive(reply: response.reply, goal: goal, progress: progress, contextIntent: contextIntent)
+            }
+        }
+        return finishDrive(reply: CompanionPhrases.tooManySteps(for: goal), goal: goal, progress: progress, contextIntent: contextIntent)
+    }
+
+    private func finishDrive(reply: String, goal: String, progress: [String], contextIntent: CommandIntent?) -> CompanionTurnOutcome {
+        let text = reply.isEmpty ? CompanionPhrases.done(for: goal) : reply
+        SpeechLogStore.shared.append("Drive finished after \(progress.count) steps: \(text)")
+        recordCompanionOutcome(.ok("done: " + progress.joined(separator: "; ")))
+        transcript = ""
+        lastResult = text
+        hudState = .success
+        refreshHUD()
+        speakReply(text)
+        return CompanionTurnOutcome(result: .ok(text), historyIntent: "Companion: \(progress.count) steps", contextIntent: contextIntent, spoken: true)
+    }
+
+    /// "clickElement 12" → "clicked “Send message”" for the model's notes.
+    static func describe(_ step: ActionPlanStep, in snapshot: ScreenSnapshot) -> String {
+        switch step.kind {
+        case .clickElement:
+            let label = Int(step.value).flatMap { id in snapshot.elements.first { $0.id == id }?.label } ?? step.value
+            return "clicked “\(label)”"
+        case .typeText: return "typed “\(step.value)”"
+        case .openApp: return "opened \(step.value)"
+        case .shortcut: return "pressed \(step.value)"
+        default: return "\(step.kind.rawValue) \(step.value)"
+        }
+    }
+
+    private func startDriveEscapeMonitor() {
+        stopDriveEscapeMonitor()
+        driveEscapeMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard event.keyCode == 53 else { return }
+            MainActor.assumeIsolated { self?.driveCancelled = true }
+        }
+    }
+
+    private func stopDriveEscapeMonitor() {
+        if let monitor = driveEscapeMonitor { NSEvent.removeMonitor(monitor) }
+        driveEscapeMonitor = nil
+    }
+
+    // MARK: - Walkthrough: one step per click
+
+    func startWalkthrough(goal: String, firstStep: String, language: SpokenLanguage?) {
+        endWalkthrough()
+        let guide = CompanionWalkthrough(goal: goal, language: language, shown: [firstStep])
+        guide.clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in
+            MainActor.assumeIsolated { self?.walkthroughClicked() }
+        }
+        walkthrough = guide
+        restartWalkthroughTimeout()
+        SpeechLogStore.shared.append("Walkthrough started: \(goal)")
+    }
+
+    func endWalkthrough() {
+        guard let guide = walkthrough else { return }
+        if let monitor = guide.clickMonitor { NSEvent.removeMonitor(monitor) }
+        guide.timeout?.cancel()
+        walkthrough = nil
+    }
+
+    private func restartWalkthroughTimeout() {
+        walkthrough?.timeout?.cancel()
+        walkthrough?.timeout = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(90))
+            guard !Task.isCancelled else { return }
+            self?.endWalkthrough()
+        }
+    }
+
+    private func walkthroughClicked() {
+        guard let guide = walkthrough, !guide.isBusy, !isPushToTalkActive, companionTurnTask == nil else { return }
+        guide.isBusy = true
+        restartWalkthroughTimeout()
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.walkthrough?.isBusy = false }
+            // Let the click take effect (a menu opens, a page changes).
+            try? await Task.sleep(for: .milliseconds(900))
+            guard self.walkthrough === guide else { return }
+            let snapshot = await self.screenCollector.collect(includeImage: self.settings.companionSendsScreenshot)
+            var request = CompanionTurnRequest(
+                transcript: guide.goal,
+                snapshot: snapshot,
+                history: self.activeCompanionConversation(),
+                recentActions: "",
+                allowActions: false
+            )
+            if let language = guide.language { request.language = language }
+            request.walkthroughProgress = guide.shown
+            let brain = CompanionBrain(configuration: self.settings.companionConfiguration(includeClaudeKey: true))
+            guard let response = try? await brain.respond(to: request), self.walkthrough === guide else { return }
+            SpeechLogStore.shared.append("Walkthrough step \(guide.shown.count + 1): \(response.reply) point: \(response.pointElement) done: \(response.goalDone)")
+            guide.shown.append(response.reply)
+            self.lastResult = response.reply
+            self.hudState = .success
+            self.refreshHUD()
+            self.pointBuddy(for: response, snapshot: snapshot, reply: response.reply)
+            self.speakReply(response.reply)
+            // Still pointing at something to click: keep guiding, even if
+            // the model already calls it done; it ends on a pointless answer.
+            if (response.goalDone && !response.pointsAtSomething) || guide.shown.count >= 8 {
+                self.endWalkthrough()
+            }
+        }
     }
 
     private func cancelledOutcome() -> CompanionTurnOutcome {
@@ -321,10 +728,11 @@ extension VoicePilotAppModel {
 
     @discardableResult
     private func pointBuddy(for response: CompanionResponse, snapshot: ScreenSnapshot, reply: String) -> Bool {
+        let duration = min(14, 4.5 + Double(reply.count) / 14)
+        drawOnScreen(for: response, snapshot: snapshot, duration: duration + 2)
         guard settings.cursorAssistantEnabled, let target = snapshot.pointTarget(for: response) else { return false }
 
         let label = String(target.label.prefix(40))
-        let duration = min(14, 4.5 + Double(reply.count) / 14)
         refreshHUD()
         cursorAssistantWindow.point(
             at: ScreenGeometry.appKitPoint(fromQuartz: target.point),
@@ -332,6 +740,20 @@ extension VoicePilotAppModel {
             duration: duration
         )
         return true
+    }
+
+    /// Circles what the answer is about: the controls the model listed in
+    /// `draw` (numbered steps), or else the one it points at.
+    private func drawOnScreen(for response: CompanionResponse, snapshot: ScreenSnapshot, duration: TimeInterval) {
+        guard settings.cursorAssistantEnabled else { return }
+        let rings = snapshot.drawingTargets(for: response).map { ScreenDrawing(frame: Self.appKitRect($0.frame), label: $0.label) }
+        guard !rings.isEmpty else { return }
+        cursorAssistantWindow.draw(rings, duration: duration)
+    }
+
+    /// Quartz (top-left origin) rect → AppKit (bottom-left origin) rect.
+    static func appKitRect(_ quartz: CGRect) -> CGRect {
+        CGRect(origin: ScreenGeometry.appKitPoint(fromQuartz: CGPoint(x: quartz.minX, y: quartz.maxY)), size: quartz.size)
     }
 
     // MARK: - Actions
@@ -343,6 +765,10 @@ extension VoicePilotAppModel {
             if index > 0 { try? await Task.sleep(for: .milliseconds(220)) }
             if Task.isCancelled { return (.failed("Stopped."), contextIntent) }
             switch step.kind {
+            case .explain:
+                last = await explainScreen(question: step.value, snapshot: snapshot)
+            case .research:
+                last = await research(step.value)
             case .clickElement:
                 guard let id = Int(step.value), let element = snapshot.element(id: id) else {
                     return (.failed("I couldn't find that item on the screen any more."), contextIntent)
@@ -413,7 +839,7 @@ extension VoicePilotAppModel {
         guard settings.spokenRepliesEnabled else { return }
         let spoken = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !spoken.isEmpty else { return }
-        let uzbek = SpokenLanguage.detect(spoken) == .uzbek
+        let uzbek = settings.companionLanguage == .uzbekAndEnglish && SpokenLanguage.detect(spoken) == .uzbek
         replySpeaker.speak(spoken, localService: (usesLocalSpeechService || uzbek) ? localVoiceService : nil)
     }
 
@@ -421,21 +847,71 @@ extension VoicePilotAppModel {
         replySpeaker.preview(language: language, localService: localVoiceService)
     }
 
+    // MARK: - Voice print
+
+    var voicePrintActive: Bool {
+        settings.voicePrintEnabled && VoicePrint.shared.isEnrolled && VoicePrint.shared.isAvailable
+    }
+
+    /// False only when the voice print is on and this audio is someone else.
+    func soundsLikeUser(_ wav: Data?, duration: TimeInterval, source: String) async -> Bool {
+        guard voicePrintActive else { return true }
+        let verdict = await VoicePrint.shared.verify(wav: wav, duration: duration, strictness: settings.voicePrintStrictness)
+        switch verdict {
+        case .accepted(let score):
+            SpeechLogStore.shared.append("Voice print (\(source)): you, \(Int((score * 100).rounded()))%")
+        case .rejected(let score):
+            SpeechLogStore.shared.append("Voice print (\(source)): not you, \(Int((score * 100).rounded()))% — ignored")
+        case .skipped(let reason):
+            SpeechLogStore.shared.append("Voice print (\(source)) skipped: \(reason)")
+        }
+        return verdict.allows
+    }
+
+    /// Checks the last few seconds the hands-free recognizer heard.
+    func recentSpeechSoundsLikeUser(source: String) async -> Bool {
+        guard voicePrintActive else { return true }
+        let recent = speechRecognizer.recentAudio.wav(lastSeconds: 4)
+        return await soundsLikeUser(recent?.data, duration: recent?.duration ?? 0, source: source)
+    }
+
+    /// Hands-free listening hears the room, including VoicePilot's own reply.
+    /// True when `text` is most likely that reply coming back.
+    func isEchoOfOwnReply(_ text: String) -> Bool {
+        if replySpeaker.isSpeaking { return true }
+        let sinceReply = Date().timeIntervalSince(replySpeaker.lastFinishedAt)
+        if sinceReply < 1.0 { return true }
+        guard sinceReply < 30 else { return false }
+        let heard = Set(StringNormalizer.normalize(text).split(separator: " "))
+        let said = Set(StringNormalizer.normalize(replySpeaker.lastSpokenText).split(separator: " "))
+        guard heard.count >= 2, !said.isEmpty else { return false }
+        return Double(heard.intersection(said).count) / Double(heard.count) >= 0.7
+    }
+
     // MARK: - Conversation memory
 
+    /// The last 10 minutes of conversation (up to 10 turns), so follow-ups
+    /// like "why didn't it play?" or "do that again" have context.
     func activeCompanionConversation() -> [CompanionTurn] {
-        if let updated = companionConversationUpdatedAt, Date().timeIntervalSince(updated) > 600 {
-            companionConversation.removeAll()
-        }
+        companionConversation.removeAll { Date().timeIntervalSince($0.at) > 600 }
         return companionConversation
     }
 
-    func appendCompanionConversation(user: String, assistant: String) {
-        companionConversation.append(CompanionTurn(user: user, assistant: assistant))
-        if companionConversation.count > 6 {
-            companionConversation.removeFirst(companionConversation.count - 6)
+    func appendCompanionConversation(user: String, assistant: String, outcome: String = "") {
+        companionConversation.append(CompanionTurn(user: user, assistant: assistant, outcome: outcome))
+        if companionConversation.count > 10 {
+            companionConversation.removeFirst(companionConversation.count - 10)
         }
         companionConversationUpdatedAt = Date()
+    }
+
+    /// Records what the last turn's actions really did.
+    func recordCompanionOutcome(_ result: CommandResult) {
+        guard !companionConversation.isEmpty else { return }
+        let message = result.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        companionConversation[companionConversation.count - 1].outcome = result.success
+            ? (message.isEmpty ? "done" : "done: \(message)")
+            : "failed: \(message)"
     }
 
     func clearCompanionConversation() {
@@ -487,6 +963,104 @@ extension VoicePilotAppModel {
 
 /// Short phrases the companion recognises or says without asking the AI.
 enum CompanionPhrases {
+    /// Splits off the Enter that would send a typed message, so the user
+    /// confirms sending ("yes" / "ha") instead of VoicePilot sending it.
+    static func holdBackSend(_ steps: [ActionPlanStep], app: String, request: String, safetyMode: Bool) -> (now: [ActionPlanStep], held: [ActionPlanStep]?) {
+        guard safetyMode, let typed = steps.firstIndex(where: { $0.kind == .typeText }) else { return (steps, nil) }
+        let sends = steps.indices.filter { $0 > typed && steps[$0].kind == .shortcut && steps[$0].value == "enter" }
+        guard !sends.isEmpty else { return (steps, nil) }
+        let messagingApps = ["telegram", "whatsapp", "messages", "slack", "discord", "mail", "outlook", "signal", "teams", "messenger", "gmail"]
+        let lowered = (app + " " + request).lowercased()
+        let messageWords = ["message", "send", "tell ", "reply", "text ", "email", "xabar", "yubor", "yoz", "ayt", "напиши", "отправь", "сообщ"]
+        guard messagingApps.contains(where: lowered.contains) || messageWords.contains(where: lowered.contains) else { return (steps, nil) }
+        let now = steps.enumerated().filter { !sends.contains($0.offset) }.map(\.element)
+        return (now, sends.map { steps[$0] })
+    }
+
+    static func typedAskToSend(for request: String) -> String {
+        switch SpokenLanguage.detect(request) {
+        case .uzbek: "Xabarni yozdim. Yuboraymi?"
+        case .russian: "Я написал сообщение. Отправить?"
+        default: "I've typed it. Should I send it?"
+        }
+    }
+
+    /// "Research …", "summarize this page" and the like, recognised without
+    /// the planner so the answer starts sooner.
+    static func knowledgeStep(for request: String) -> ActionPlanStep? {
+        let text = " " + request.lowercased().replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: #"[?.!,]"#, with: " ", options: .regularExpression)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression) + " "
+        let research = [" research ", " look up ", " search the web", " search the internet", " find out ", " google ",
+                        " internetdan qidir", " internetdan top", " internetdan izla", " найди в интернете", " поищи в интернете"]
+        if research.contains(where: text.contains) {
+            return ActionPlanStep(kind: .research, value: request.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let explain = [
+            " explain this page", " explain this document", " explain this article", " explain this documentation",
+            " explain the documentation", " explain what's on my screen", " explain my screen", " explain this code",
+            " explain this error", " explain this pdf", " explain this email", " summarize this", " summarise this",
+            " summarize the page", " summarize the article", " what is this page about", " what's this page about",
+            " what is this article about", " what is this document about", " what's this article about", " tl dr ", " tldr ",
+            " read this for me", " bu sahifa nima haqida", " buni tushuntir", " ekranni tushuntir", " hujjatni tushuntir",
+            " qisqacha aytib ber", " объясни эту страницу", " о чём эта страница", " кратко перескажи"
+        ]
+        if explain.contains(where: text.contains) {
+            return ActionPlanStep(kind: .explain, value: request.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return nil
+    }
+
+    static func knowledgeFiller(for request: String, research: Bool) -> String {
+        switch SpokenLanguage.detect(request) {
+        case .uzbek: research ? "Hozir qidirib ko'raman." : "Hozir o'qib chiqaman."
+        case .russian: research ? "Сейчас поищу." : "Сейчас прочитаю."
+        default: research ? "Let me look that up." : "Let me read it."
+        }
+    }
+
+    static func stopped(for request: String) -> String {
+        switch SpokenLanguage.detect(request) {
+        case .uzbek: "To'xtatdim."
+        case .russian: "Остановился."
+        default: "Okay, I stopped."
+        }
+    }
+
+    static func tooManySteps(for request: String) -> String {
+        switch SpokenLanguage.detect(request) {
+        case .uzbek: "Bir nechta qadam qildim, lekin oxiriga yetmadi. Qolganini ayting."
+        case .russian: "Я сделал несколько шагов, но не закончил. Скажите, что дальше."
+        default: "I did several steps but couldn't finish. Tell me what's left."
+        }
+    }
+
+    static func retrying(for request: String) -> String {
+        switch SpokenLanguage.detect(request) {
+        case .uzbek: "Kechirasiz, ishlamadi. Yana urinib ko'raman."
+        case .russian: "Извините, не получилось. Пробую ещё раз."
+        default: "Sorry, that didn't work. Let me try again."
+        }
+    }
+
+    /// "It didn't play", "try again", "fix it", "qayta", "ishlamadi"…
+    static func asksToRetry(_ text: String) -> Bool {
+        let lowered = " " + text.lowercased().replacingOccurrences(of: "’", with: "'") + " "
+        let phrases = [
+            "try again", "again", "fix it", "fix that", "fix this", "didn't play", "did not play", "didn't work", "did not work",
+            "not working", "doesn't work", "isn't playing", "not playing", "still not", "redo",
+            "qayta", "yana bir", "ishlamadi", "o'ynamadi", "qo'ymading", "chalmadi", "chiqmadi", "to'g'irla",
+            "еще раз", "ещё раз", "снова", "не работает", "не играет", "исправь"
+        ]
+        return phrases.contains { lowered.contains($0) }
+    }
+
+    /// The reply talks about opening or launching something.
+    static func mentionsOpening(_ reply: String) -> Bool {
+        let lowered = reply.lowercased()
+        return ["open", "launch", "ochib", "ochaman", "ochyapman", "ishga tushir", "открыва", "запуска"].contains { lowered.contains($0) }
+    }
+
     static func isAffirmative(_ text: String) -> Bool {
         let normalized = StringNormalizer.normalize(text)
         let words: Set<String> = ["yes", "yeah", "yep", "sure", "ok", "okay", "do it", "go ahead", "please do",
@@ -530,5 +1104,22 @@ enum CompanionPhrases {
             "удал", "оплат", "купи", "отправ", "подтверд", "выйти"
         ]
         return !words.isDisjoint(with: riskyWords) || riskyPhrases.contains { normalized.contains($0) }
+    }
+}
+
+/// A step-by-step guide that shows the next click after each click.
+@MainActor
+final class CompanionWalkthrough {
+    let goal: String
+    let language: SpokenLanguage?
+    var shown: [String]
+    var isBusy = false
+    var clickMonitor: Any?
+    var timeout: Task<Void, Never>?
+
+    init(goal: String, language: SpokenLanguage?, shown: [String]) {
+        self.goal = goal
+        self.language = language
+        self.shown = shown
     }
 }

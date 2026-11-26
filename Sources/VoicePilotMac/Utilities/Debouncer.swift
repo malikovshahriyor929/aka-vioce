@@ -9,9 +9,10 @@ final class Debouncer {
         self.delay = delay
     }
 
-    func schedule(_ operation: @escaping @MainActor () -> Void) {
+    func schedule(after customDelay: Duration? = nil, _ operation: @escaping @MainActor () -> Void) {
         task?.cancel()
-        task = Task { [delay] in
+        let delay = customDelay ?? delay
+        task = Task {
             try? await Task.sleep(for: delay)
             guard !Task.isCancelled else { return }
             operation()

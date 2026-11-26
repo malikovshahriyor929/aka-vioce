@@ -9,6 +9,8 @@ struct CompanionSettingsView: View {
     @ObservedObject var permissions: PermissionManager
     @ObservedObject var modelHealth: ModelHealthMonitor
     @EnvironmentObject private var model: VoicePilotAppModel
+    @ObservedObject private var naturalVoices = NaturalVoiceService.shared
+    @ObservedObject private var voicePrint = VoicePrint.shared
     @State private var apiKeyDraft = ""
     @State private var apiKeyMessage = ""
     @State private var englishVoices: [ReplySpeaker.VoiceOption] = []
@@ -28,7 +30,7 @@ struct CompanionSettingsView: View {
                         Text("Cursor companion")
                             .font(.title3.weight(.semibold))
                     }
-                    Text("Hold Control + Option, ask about anything on your screen, then let go. VoicePilot looks at the screen, answers out loud, flies the cursor buddy to what it is talking about, and can click, type, and open things for you.")
+                    Text("Hold Control + Option, ask about anything on your screen, then let go. VoicePilot looks at the screen, answers out loud and flies the cursor buddy to what it is talking about. Ask it to do something (\"open Telegram and tell Ali I'm late\") and it works through every screen until it is done; press Esc to stop it. Ask how to do something and it shows one step at a time, the next one after each click. Add Shift (Control + Option + Shift) to dictate: what you say is typed where your text cursor is.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -45,8 +47,8 @@ struct CompanionSettingsView: View {
                 )
                 requirementRow(
                     "Speech Recognition",
-                    detail: settings.speechEngine == .localService
-                        ? "Backup transcript when the local Uzbek service is down."
+                    detail: settings.companionLanguage == .uzbekAndEnglish && settings.speechEngine == .localService
+                        ? "Hears English names and backs up the local Uzbek service."
                         : "Turns your voice into text.",
                     status: permissions.snapshot.speech,
                     action: ("Request", { model.requestSpeechPermission() })
@@ -64,6 +66,19 @@ struct CompanionSettingsView: View {
                     action: ("Open Settings", { model.requestScreenRecordingStatusPrompt() })
                 )
                 Button("Refresh Permissions") { model.refreshPermissions() }
+            }
+
+            Section("Language") {
+                Picker("Listen and answer in", selection: $settings.companionLanguage) {
+                    ForEach(CompanionLanguage.allCases) { language in
+                        Text(language.rawValue).tag(language)
+                    }
+                }
+                Text(settings.companionLanguage == .english
+                     ? "Apple Speech hears you in English and replies use the natural English voice."
+                     : "Uses the local Uzbek speech service and mixes in English names. Still rough; English is more reliable.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section("Brain") {
@@ -176,8 +191,9 @@ struct CompanionSettingsView: View {
                         .font(.caption.monospacedDigit())
                         .frame(width: 44)
                 }
+                naturalVoicesRow
                 HStack(alignment: .top) {
-                    Text("Apple's free Premium voices (Ava, Zoe, Evan, Nathan…) sound far more natural than the built-in ones. Download them under Accessibility → Spoken Content → System voice → Manage Voices, then pick them here.")
+                    Text("Apple's free Premium voices (Ava, Zoe, Evan, Nathan…) also sound natural. Download them under Accessibility → Spoken Content → System voice → Manage Voices, then pick them here.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -186,8 +202,37 @@ struct CompanionSettingsView: View {
                 }
             }
             .onAppear(perform: reloadVoices)
+            .onChange(of: naturalVoices.isInstalled) { _, _ in reloadVoices() }
             .onReceive(NotificationCenter.default.publisher(for: AVSpeechSynthesizer.availableVoicesDidChangeNotification)) { _ in
                 reloadVoices()
+            }
+
+            Section("Only hear me") {
+                Text("While you hold Control + Option, VoicePilot turns the Mac's sound down like Siri, ignores its own replies, and with a voice print answers only you. For other people talking nearby, switch the Mic Mode to Voice Isolation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    LabeledContent("Mic mode", value: micModeName)
+                    Button("Choose Voice Isolation…") { AVCaptureDevice.showSystemUserInterface(.microphoneModes) }
+                        .controlSize(.small)
+                }
+                voicePrintRows
+            }
+
+            Section("Names") {
+                Toggle("Learn names from my Contacts", isOn: $settings.learnContactNames)
+                    .onChange(of: settings.learnContactNames) { _, enabled in
+                        guard enabled else { return }
+                        Task {
+                            _ = await NameLexicon.shared.loadContacts()
+                            await SpeechNamesModel.shared.build(names: NameLexicon.shared.names)
+                        }
+                    }
+                Text("VoicePilot already knows common Uzbek names, artists and places, and the names it sees on your screen. With Contacts it also hears your friends' names right (“message Dilnoza”). Names stay on this Mac.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Section("Behaviour") {
@@ -215,7 +260,7 @@ struct CompanionSettingsView: View {
                         .textSelection(.enabled)
                 }
                 LabeledContent("Last screen read", value: model.lastCompanionSnapshotSummary)
-                Text("Try: “What does this button do?”, “Where do I change the font?”, “Bu nima?”, “Open Safari and search for flights to Tashkent”, or “Click Sign in”.")
+                Text("Try: “What does this button do?”, “How do I export this as a PDF?”, “Open Telegram and tell Ali I'll be late”, “Open Safari and search for flights to Tashkent”, “Play Back in Black”, “Turn it down”, or “Open the camera”.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -239,8 +284,99 @@ struct CompanionSettingsView: View {
         }
     }
 
+    @ViewBuilder
+    private var naturalVoicesRow: some View {
+        if naturalVoices.isInstalled {
+            Text("Natural English voices (Kokoro) run on this Mac, offline. Pick one above; Apple voices are the backup.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if let progress = naturalVoices.installProgress {
+            VStack(alignment: .leading, spacing: 4) {
+                ProgressView(value: progress)
+                Text(naturalVoices.installStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Natural English voices")
+                    Text(naturalVoices.installStatus.isEmpty
+                         ? "Apple's built-in English voices sound robotic. Kokoro is a small neural voice that runs offline on this Mac (about 400 MB download)."
+                         : naturalVoices.installStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                Button("Download") { Task { await naturalVoices.install() } }
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var voicePrintRows: some View {
+        Toggle("Answer only my voice (voice print)", isOn: $settings.voicePrintEnabled)
+        if !voicePrint.isAvailable {
+            Text("The voice print uses the local voice engine: download the natural voices in the Voice section first.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if voicePrint.isEnrolled, voicePrint.samples.isEmpty {
+            HStack {
+                Text("Your voice print is saved on this Mac.")
+                Spacer()
+                Button(voicePrint.isRecording ? "Listening…" : "Test") {
+                    Task { await voicePrint.test(strictness: settings.voicePrintStrictness) }
+                }
+                .disabled(voicePrint.isRecording)
+                Button("Re-record") { voicePrint.delete(); voicePrint.restartEnrollment() }
+                Button("Delete") { voicePrint.delete() }
+            }
+            .controlSize(.small)
+            Picker("Strictness", selection: $settings.voicePrintStrictness) {
+                ForEach(VoicePrintStrictness.allCases) { level in
+                    Text(level.rawValue).tag(level)
+                }
+            }
+            Text("Needs a \(Int((voicePrint.threshold(strictness: settings.voicePrintStrictness) * 100).rounded()))% match. Use Relaxed if it ignores you, Strict if others get through.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else {
+            let index = min(voicePrint.samples.count, VoicePrint.samplesNeeded - 1)
+            Text("Record your voice print: read each sentence out loud in your normal voice (\(index + 1) of \(VoicePrint.samplesNeeded)).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("“\(VoicePrint.phrases[index])”")
+                .italic()
+            HStack {
+                Button(voicePrint.isRecording ? "Recording…" : "Record sentence \(index + 1)") {
+                    Task { await voicePrint.recordSample() }
+                }
+                .disabled(voicePrint.isRecording)
+                if voicePrint.isRecording {
+                    ProgressView(value: Double(voicePrint.level))
+                        .frame(width: 140)
+                }
+            }
+        }
+        if !voicePrint.status.isEmpty {
+            Text(voicePrint.status)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var micModeName: String {
+        switch AVCaptureDevice.preferredMicrophoneMode {
+        case .voiceIsolation: "Voice Isolation"
+        case .wideSpectrum: "Wide Spectrum"
+        default: "Standard"
+        }
+    }
+
     private func reloadVoices() {
-        englishVoices = ReplySpeaker.voiceOptions(languagePrefix: "en", preferredRegion: "en-US")
+        englishVoices = ReplySpeaker.naturalVoiceOptions() + ReplySpeaker.voiceOptions(languagePrefix: "en", preferredRegion: "en-US")
         russianVoices = ReplySpeaker.voiceOptions(languagePrefix: "ru", preferredRegion: "ru-RU")
     }
 

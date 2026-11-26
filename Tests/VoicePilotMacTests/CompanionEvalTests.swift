@@ -416,8 +416,13 @@ final class CompanionEvalTests: XCTestCase {
                 }.joined(separator: ", ")
                 if !evalCase.steps.isEmpty {
                     score.action.total += 1
+                    // A task can also start with its first steps and `done`
+                    // false: the app then looks again and continues (drive).
                     let ok = evalCase.steps.contains { set in
                         set.allSatisfy { expectation in response.steps.contains { expectation.matches($0, in: snapshot) } }
+                            || (!response.goalDone && !response.steps.isEmpty
+                                && response.steps.allSatisfy { step in set.contains { $0.matches(step, in: snapshot) } }
+                                && set.first.map { first in response.steps.contains { first.matches($0, in: snapshot) } } == true)
                     }
                     if ok { score.action.pass += 1 }
                     marks.append("steps\(ok ? "✓" : "✗")[\(stepText)]")

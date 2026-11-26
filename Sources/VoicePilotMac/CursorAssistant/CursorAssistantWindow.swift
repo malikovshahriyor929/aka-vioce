@@ -11,6 +11,8 @@ final class CursorAssistantWindow {
     private let tracker = CursorTracker()
     private var pendingHide: DispatchWorkItem?
     private var pointResetTask: Task<Void, Never>?
+    private var drawingResetTask: Task<Void, Never>?
+    private var drawingMonitor: Any?
 
     var isPointing: Bool { presentation?.pointTarget != nil }
 
@@ -66,6 +68,7 @@ final class CursorAssistantWindow {
     func hide() {
         pendingHide?.cancel()
         pointResetTask?.cancel()
+        clearDrawings()
         presentation?.pointTarget = nil
         presentation?.isPresented = false
         tracker.stop()
@@ -97,6 +100,43 @@ final class CursorAssistantWindow {
             try? await Task.sleep(for: .seconds(duration))
             guard !Task.isCancelled else { return }
             self?.clearPointing()
+        }
+    }
+
+    /// Draws rings around controls for `duration`. A click or a scroll
+    /// clears them, since what they circle may have moved.
+    func draw(_ drawings: [ScreenDrawing], duration: TimeInterval) {
+        guard let presentation, !drawings.isEmpty else { return }
+        drawingResetTask?.cancel()
+        if let first = drawings.first, presentation.pointTarget == nil {
+            move(to: currentScreenFrame(for: CGPoint(x: first.frame.midX, y: first.frame.midY)))
+        }
+        presentation.drawings = drawings
+        if drawingMonitor == nil {
+            drawingMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .scrollWheel]) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    // Give a click a moment so the ring is seen landing on it.
+                    Task { @MainActor [weak self] in
+                        try? await Task.sleep(for: .milliseconds(180))
+                        self?.clearDrawings()
+                    }
+                }
+            }
+        }
+        drawingResetTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(duration))
+            guard !Task.isCancelled else { return }
+            self?.clearDrawings()
+        }
+    }
+
+    func clearDrawings() {
+        drawingResetTask?.cancel()
+        drawingResetTask = nil
+        if let drawingMonitor { NSEvent.removeMonitor(drawingMonitor) }
+        drawingMonitor = nil
+        if presentation?.drawings.isEmpty == false {
+            presentation?.drawings = []
         }
     }
 

@@ -67,8 +67,9 @@ final class VoicePilotAppModel: ObservableObject {
     var localVoiceService: LocalVoiceService {
         LocalVoiceService(baseURL: settings.localVoiceEndpoint)
     }
+    /// The local Uzbek recognizer is only used in Uzbek + English mode.
     var usesLocalSpeechService: Bool {
-        settings.speechEngine == .localService
+        settings.companionLanguage == .uzbekAndEnglish && settings.speechEngine == .localService
     }
     lazy var router = CommandRouter(
         appLauncher: appLauncher,
@@ -95,6 +96,30 @@ final class VoicePilotAppModel: ObservableObject {
     var companionConversation: [CompanionTurn] = []
     var companionConversationUpdatedAt: Date?
     var pendingCompanionPlan: PendingCompanionPlan?
+    /// The other recognizer's hearing of the last push-to-talk turn, so the
+    /// AI can fix names the acted-on hearing got wrong.
+    var companionAlternateHearing: (text: String, alternate: String)?
+    /// Said once per launch when missing permissions leave the companion blind.
+    var screenBlindNoticeGiven = false
+    /// Steps that failed in the last few minutes, for "try again" / "fix it".
+    var lastFailedSteps: (steps: [ActionPlanStep], at: Date)?
+    /// Wake-word listening takes one request, then goes back to waiting,
+    /// so music and videos are not turned into commands.
+    var listeningStartedByWakeWord = false
+    /// Escape stops a multi-step task ("drive") the companion is doing.
+    var driveCancelled = false
+    var driveEscapeMonitor: Any?
+    /// A step-by-step guide in progress: the next step is shown after each click.
+    var walkthrough: CompanionWalkthrough?
+    /// Longer answers (explanations, research) with their sources.
+    let answerCard = AnswerCardWindow()
+    let debugBridge = DebugBridge()
+    /// The screen read while the user is still talking, so the answer does
+    /// not wait for it after they let go.
+    var prefetchedSnapshot: (task: Task<ScreenSnapshot, Never>, at: Date, cursor: CGPoint)?
+    /// When the user let go of the talk keys, to log how fast the reply came.
+    var turnReleasedAt: Date?
+    var wakeWordListenTimeout: Task<Void, Never>?
 
     var canStartListening: Bool {
         !wantsListening && !listeningLifecycle.isStartingOrListening
@@ -106,6 +131,8 @@ final class VoicePilotAppModel: ObservableObject {
 
     init() {
         permissions.refresh()
+        let granted = permissions.snapshot
+        SpeechLogStore.shared.append("Permissions at launch: microphone \(granted.microphone), speech \(granted.speech), accessibility \(granted.accessibility), screen recording \(granted.screenRecording)")
         listeningHotkey.start(
             onPress: { [weak self] in self?.beginPushToTalk() },
             onRelease: { [weak self] in self?.endPushToTalk() },
@@ -117,6 +144,29 @@ final class VoicePilotAppModel: ObservableObject {
         pushToTalkRecorder.onPartialTranscript = { [weak self] text in
             self?.pushToTalkHeard(text)
         }
+        Task { [weak self] in
+            // Teach on-device speech recognition the Uzbek names (and the
+            // user's contacts when allowed) so they are heard right.
+            guard let self else { return }
+            if self.settings.learnContactNames { _ = await NameLexicon.shared.loadContacts() }
+            await SpeechNamesModel.shared.build(names: NameLexicon.shared.names)
+        }
+        replySpeaker.onStart = { [weak self] in
+            guard let self, let released = self.turnReleasedAt else { return }
+            self.turnReleasedAt = nil
+            SpeechLogStore.shared.append(String(format: "Reply heard %.1fs after the talk keys were released", Date().timeIntervalSince(released)))
+        }
+        PersonalAssistant.shared.onAnnounce = { [weak self] text in
+            guard let self else { return }
+            self.lastResult = text
+            self.hudState = .success
+            self.refreshHUD()
+            self.speakReply(text)
+        }
+        if permissions.snapshot.microphone == .granted {
+            pushToTalkRecorder.prewarm()
+        }
+        debugBridge.start { [weak self] text in self?.handleManualCommand(text) }
         if settings.companionEnabled {
             ScreenTextRecognizer.warmUp()
             Task { [weak self] in
@@ -131,6 +181,10 @@ final class VoicePilotAppModel: ObservableObject {
             .sink { [weak self] english, russian, rate in
                 self?.replySpeaker.preferredVoices = ["en": english, "ru": russian]
                 self?.replySpeaker.rateMultiplier = Float(rate)
+                // Load the natural English voice before the first reply needs it.
+                if self?.replySpeaker.naturalVoiceName() != nil {
+                    NaturalVoiceService.shared.warmUp()
+                }
             }
             .store(in: &cancellables)
         replySpeaker.onFinish = { [weak self] in
@@ -146,7 +200,9 @@ final class VoicePilotAppModel: ObservableObject {
                 guard let self else { return }
                 if self.isWakeWordListening {
                     self.handleWakeWordTranscript(text)
-                } else {
+                } else if self.isEchoOfOwnReply(text) {
+                    SpeechLogStore.shared.append("Ignored own reply heard by the mic: \(text)")
+                } else if await self.recentSpeechSoundsLikeUser(source: "hands-free") {
                     await self.handleFinalTranscript(text)
                 }
             }
@@ -158,7 +214,7 @@ final class VoicePilotAppModel: ObservableObject {
 
         // Warm the voice service at launch so the first command is not the
         // thing that waits for models to load.
-        if settings.speechEngine == .localService, settings.autoStartVoiceService {
+        if usesLocalSpeechService, settings.autoStartVoiceService {
             Task { [weak self] in await self?.ensureVoiceServiceRunning() }
         }
 
@@ -281,7 +337,21 @@ final class VoicePilotAppModel: ObservableObject {
 
     }
 
-    func startListening() {
+    func startListening(fromWakeWord: Bool = false) {
+        listeningStartedByWakeWord = fromWakeWord && settings.companionEnabled
+        wakeWordListenTimeout?.cancel()
+        if listeningStartedByWakeWord {
+            AudioDucker.duck()
+            wakeWordListenTimeout = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(9))
+                // Only give up when nothing at all was heard; a request in
+                // progress is finished by the pause detector instead.
+                guard let self, !Task.isCancelled, self.listeningStartedByWakeWord, !self.isProcessingSpeechCommand,
+                      self.transcript.isEmpty else { return }
+                SpeechLogStore.shared.append("Wake word: nothing said, back to waiting")
+                self.finishWakeWordRequest()
+            }
+        }
         Task {
             SpeechLogStore.shared.append("Start Listening action reached app model")
             wakeWordTransitionTask?.cancel()
@@ -470,6 +540,16 @@ final class VoicePilotAppModel: ObservableObject {
         do {
             let text = try await localVoiceService.transcribe(wav: wav)
             SpeechLogStore.shared.append("Local service transcript: \(text)")
+            let seconds = Double(max(0, wav.count - 44)) / 32_000
+            let someoneElse = !isEchoOfOwnReply(text) ? !(await soundsLikeUser(wav, duration: seconds, source: "hands-free")) : false
+            if isEchoOfOwnReply(text) || someoneElse {
+                if !someoneElse { SpeechLogStore.shared.append("Ignored own reply heard by the mic: \(text)") }
+                listeningLifecycle = .listening
+                hudState = .listening
+                lastResult = "Listening... say a command"
+                refreshHUD()
+                return
+            }
             transcript = text
             await handleFinalTranscript(text, isCompleteUtterance: true)
         } catch LocalVoiceService.ServiceError.emptyTranscript {
@@ -1164,11 +1244,32 @@ final class VoicePilotAppModel: ObservableObject {
         }
 
         wakeWordTriggerInProgress = true
-        SpeechLogStore.shared.append("Wake word detected: \(text)")
-        lastResult = "OneDesk activated. Listening..."
-        hudState = .processing
-        refreshHUD()
-        startListening()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Videos and music say things that sound like "OneDesk". While
+            // the Mac is playing sound, only the enrolled voice may wake it.
+            let soundPlaying = SystemAudio.isPlaying()
+            let rejected: Bool
+            if soundPlaying, !self.voicePrintActive {
+                SpeechLogStore.shared.append("Wake word ignored while the Mac is playing sound (\(text)); hold Control + Option, or record a voice print")
+                rejected = true
+            } else {
+                rejected = !(await self.recentSpeechSoundsLikeUser(source: "wake word"))
+            }
+            guard !rejected else {
+                // Start a fresh session so the same words are not checked again.
+                self.wakeWordTriggerInProgress = false
+                self.speechRecognizer.stop()
+                self.isWakeWordListening = false
+                self.scheduleWakeWordRestart(after: .milliseconds(400))
+                return
+            }
+            SpeechLogStore.shared.append("Wake word detected: \(text)")
+            self.lastResult = "OneDesk activated. Listening..."
+            self.hudState = .processing
+            self.refreshHUD()
+            self.startListening(fromWakeWord: true)
+        }
     }
 
     private func wakeWordRemainder(in text: String) -> String? {
@@ -1261,6 +1362,8 @@ final class VoicePilotAppModel: ObservableObject {
             return
         }
 
+        // The request has been heard: give the user their sound back.
+        AudioDucker.restore()
         let cleanCommand = commandExtractor.extractLatestCommand(from: text)
         let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let commandText = isCompleteUtterance && !trimmedText.isEmpty
@@ -1365,8 +1468,37 @@ final class VoicePilotAppModel: ObservableObject {
             }
         } else {
             stopSpeechForCommandExecution()
-            result = await router.route(intent, rawText: commandText)
-            historyIntent = intent.displayName
+            let direct = await router.route(intent, rawText: commandText)
+            if !direct.success, settings.companionEnabled, settings.aiEnabled, isRetryableWithCompanion(intent) {
+                // A misheard name ("open sport") fails fast; the companion sees
+                // the screen and both hearings and usually gets it right.
+                SpeechLogStore.shared.append("Direct command failed (\(direct.message)); asking the companion instead")
+                let outcome = await runCompanionTurn(commandText, parsedIntent: .unknown(commandText))
+                result = outcome.result
+                historyIntent = outcome.historyIntent
+                alreadySpoken = outcome.spoken
+                if let contextIntent = outcome.contextIntent {
+                    successfulContextIntent = contextIntent
+                }
+            } else {
+                result = direct
+                historyIntent = intent.displayName
+                if !direct.success {
+                    switch intent {
+                    case .playMedia(let query): lastFailedSteps = ([ActionPlanStep(kind: .playMedia, value: query)], Date())
+                    case .openApp(let name): lastFailedSteps = ([ActionPlanStep(kind: .openApp, value: name)], Date())
+                    default: break
+                    }
+                }
+                if settings.companionEnabled {
+                    // Direct commands belong to the conversation too.
+                    appendCompanionConversation(
+                        user: commandText,
+                        assistant: direct.message,
+                        outcome: direct.success ? "done" : "failed: \(direct.message)"
+                    )
+                }
+            }
         }
         lastExecutedCommandText = normalizedCommand
         lastExecutedAt = Date()
@@ -1391,6 +1523,11 @@ final class VoicePilotAppModel: ObservableObject {
         }
         resetCommandBuffer()
 
+        if listeningStartedByWakeWord {
+            // One request per "OneDesk"; then back to waiting for the wake word.
+            finishWakeWordRequest()
+            return
+        }
         if intent != .stop, wantsListening, !suppressCommandExecution {
             // The local recorder keeps running across commands, so there is
             // nothing to restart on that path.
@@ -1423,6 +1560,28 @@ final class VoicePilotAppModel: ObservableObject {
         }
     }
 
+    /// Ends a wake-word request: stops hands-free listening and waits for
+    /// "OneDesk" again once the reply has been spoken.
+    func finishWakeWordRequest() {
+        listeningStartedByWakeWord = false
+        wakeWordListenTimeout?.cancel()
+        wakeWordListenTimeout = nil
+        AudioDucker.restore()
+        wantsListening = false
+        isListening = false
+        partialTranscriptDebouncer.cancel()
+        if speechRecognizer.state.isListening || speechRecognizer.recognitionTaskActive || speechRecognizer.isAudioEngineRunning {
+            speechRecognizer.stop()
+        }
+        utteranceRecorder.stop()
+        listeningLifecycle = .idle
+        hudState = .idle
+        refreshHUD()
+        if !replySpeaker.isSpeaking {
+            scheduleWakeWordRestart(after: .milliseconds(700))
+        }
+    }
+
     private func waitForReplyToFinish(timeout: TimeInterval = 30) async {
         let deadline = Date().addingTimeInterval(timeout)
         while replySpeaker.isSpeaking, Date() < deadline, !Task.isCancelled {
@@ -1438,7 +1597,7 @@ final class VoicePilotAppModel: ObservableObject {
 
     private func isImmediateIntent(_ intent: CommandIntent) -> Bool {
         switch intent {
-        case .stop, .mediaControl, .browserTabs, .recallContext:
+        case .stop, .mediaControl, .browserTabs, .recallContext, .assistant:
             true
         default:
             false
@@ -1450,12 +1609,12 @@ final class VoicePilotAppModel: ObservableObject {
     /// faster than Siri.
     private func isConfidentDirectCommand(_ intent: CommandIntent, text: String) -> Bool {
         switch intent {
-        case .openApp, .scrollUp, .scrollDown, .shortcut, .mediaControl, .browserTabs, .windowControl, .playMedia, .stop:
+        case .openApp, .scrollUp, .scrollDown, .shortcut, .mediaControl, .volume, .browserTabs, .windowControl, .playMedia, .stop:
             break
         default:
             return false
         }
-        let normalized = StringNormalizer.normalize(text)
+        let normalized = CommandParser.strippingPoliteness(StringNormalizer.normalize(text))
         let words = normalized.split(separator: " ")
         guard words.count <= 6 else { return false }
         let questionWords: Set<String> = [
@@ -1464,6 +1623,13 @@ final class VoicePilotAppModel: ObservableObject {
             "как", "что", "где", "почему", "какой"
         ]
         return !words.contains { questionWords.contains(String($0)) } && !text.contains("?")
+    }
+
+    private func isRetryableWithCompanion(_ intent: CommandIntent) -> Bool {
+        switch intent {
+        case .openApp, .playMedia: true
+        default: false
+        }
     }
 
     private func isUnknownIntent(_ intent: CommandIntent) -> Bool {
@@ -1502,6 +1668,12 @@ final class VoicePilotAppModel: ObservableObject {
                 if let command = MediaCommand(rawValue: step.value.lowercased()) {
                     return .mediaControl(command)
                 }
+            case .volume:
+                return .volume(step.value)
+            case .timer, .reminder, .calendar, .findFile:
+                if let action = AssistantAction.from(step) { return .assistant(action) }
+            case .explain, .research, .sendMessage:
+                break
             case .browserTabs:
                 if let command = BrowserTabCommand(rawValue: step.value) {
                     return .browserTabs(command)
@@ -1657,7 +1829,8 @@ final class VoicePilotAppModel: ObservableObject {
         let extracted = commandExtractor.extractLatestCommand(from: transcript)
         let normalized = StringNormalizer.normalize(extracted.isEmpty ? transcript : extracted)
         guard !normalized.isEmpty, normalized != lastProcessedTranscript else { return }
-        partialTranscriptDebouncer.schedule { [weak self] in
+        // Wait for a real pause before acting, so a sentence is not cut in half.
+        partialTranscriptDebouncer.schedule(after: settings.companionEnabled ? .milliseconds(1_600) : nil) { [weak self] in
             guard let self else { return }
             let extracted = self.commandExtractor.extractLatestCommand(from: self.transcript)
             let current = StringNormalizer.normalize(extracted.isEmpty ? self.transcript : extracted)
@@ -1667,8 +1840,13 @@ final class VoicePilotAppModel: ObservableObject {
                 return
             }
             self.lastProcessedTranscript = current
+            guard !self.isEchoOfOwnReply(current) else {
+                SpeechLogStore.shared.append("Ignored own reply heard by the mic: \(current)")
+                return
+            }
             VoicePilotLog.speech.info("Debounced command processed: \(current)")
             Task { @MainActor in
+                guard await self.recentSpeechSoundsLikeUser(source: "hands-free") else { return }
                 await self.handleFinalTranscript(current)
             }
         }

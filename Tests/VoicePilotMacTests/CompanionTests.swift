@@ -296,6 +296,261 @@ final class CompanionLiveOllamaTests: XCTestCase {
         XCTAssertFalse(response.reply.isEmpty)
     }
 
+    /// Real turns from speech.log: the Uzbek recognizer garbled the names,
+    /// the English recognizer heard them right.
+    func testUsesSecondHearingForMisheardNames() async throws {
+        guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
+        let snapshot = try await makeSnapshot()
+        let cases: [(said: String, alternate: String, kind: ActionPlanStep.Kind, value: String)] = [
+            ("spotini ochliga ichida", "Spotify watch application", .openApp, "spotify"),
+            ("backin bilak qoʻshigʻini qoʻy", "Back in Black Ocean Koi", .playMedia, "back in black")
+        ]
+        for item in cases {
+            var request = CompanionTurnRequest(transcript: item.said, snapshot: snapshot, history: [], recentActions: "", allowActions: true)
+            request.alternateHearing = item.alternate
+            let started = Date()
+            let response = try await brain(model: model).respond(to: request)
+            print("LIVE mixed-language (\(String(format: "%.1f", Date().timeIntervalSince(started)))s): \(item.said) | \(item.alternate) -> \(response.reply) \(response.steps)")
+            XCTAssertTrue(
+                response.steps.contains { $0.kind == item.kind && $0.value.lowercased().contains(item.value) },
+                "\(item.said): \(response.steps)"
+            )
+            XCTAssertFalse(response.steps.contains { $0.value.lowercased().contains("ocean") }, "kept misheard Uzbek: \(response.steps)")
+            XCTAssertEqual(SpokenLanguage.detect(response.reply), .uzbek, "reply: \(response.reply)")
+        }
+    }
+
+    /// The real follow-up from speech.log: the song did not start, the user
+    /// asks why. The model must know it failed and try again.
+    func testRemembersThatTheLastActionFailed() async throws {
+        guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
+        let snapshot = try await makeSnapshot()
+        let earlier = CompanionTurn(
+            user: "Open Spotify and play back in Black",
+            assistant: "Playing Back in Black on Spotify.",
+            outcome: "failed: I opened Back In Black in Spotify, but it didn't start playing.",
+            at: Date().addingTimeInterval(-90)
+        )
+        var request = CompanionTurnRequest(transcript: "It didn't play. What's the problem? Can you fix it?", snapshot: snapshot, history: [earlier], recentActions: "", allowActions: true)
+        request.language = .english
+        let started = Date()
+        let response = try await brain(model: model).respond(to: request)
+        print("LIVE memory (\(String(format: "%.1f", Date().timeIntervalSince(started)))s): \(response.reply) \(response.steps)")
+        XCTAssertTrue(response.steps.contains { $0.kind == .playMedia && $0.value.lowercased().contains("back in black") }, "\(response.steps)")
+        XCTAssertFalse(response.reply.lowercased().contains("already playing"), response.reply)
+    }
+
+    /// Requests from speech.log the model refused ("I don't see a volume
+    /// slider", "I don't see a camera app"). Each must become an action.
+    func testActsBeyondTheScreen() async throws {
+        guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
+        let snapshot = try await makeSnapshot()
+        let apps = InstalledAppCatalog.shared.apps.map(\.name).sorted().prefix(120).joined(separator: ", ")
+        let cases: [(said: String, kind: ActionPlanStep.Kind, value: String?)] = [
+            ("Can you do yourself Spotify volume down? It's so loud.", .volume, "down"),
+            ("Can you open a camera for I can see", .openApp, "photo booth"),
+            ("Can you sing a song for me?", .playMedia, nil),
+            ("Can you open up the telegram to send a message for my friend?", .openApp, "telegram")
+        ]
+        var passed = 0
+        for item in cases {
+            var request = CompanionTurnRequest(transcript: item.said, snapshot: snapshot, history: [], recentActions: "", allowActions: true)
+            request.installedApps = apps.components(separatedBy: ", ")
+            request.language = .english
+            let started = Date()
+            let response = try await brain(model: model).respond(to: request)
+            let ok = response.steps.contains { step in
+                step.kind == item.kind && (item.value.map { step.value.lowercased().contains($0) } ?? true)
+            }
+            if ok { passed += 1 }
+            print("LIVE act (\(String(format: "%.1f", Date().timeIntervalSince(started)))s) \(ok ? "OK " : "BAD") \(item.said) -> \(response.reply) \(response.steps.map { "\($0.kind.rawValue)=\($0.value)" })")
+        }
+        XCTAssertEqual(passed, cases.count)
+    }
+
+    /// Timing on a screen as busy as a real one (100 elements, installed
+    /// apps, history). Writes the Ollama breakdown to speech.log.
+    func testLatencyOnABusyScreen() async throws {
+        guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
+        var snapshot = ScreenSnapshot.empty(cursor: CGPoint(x: 700, y: 450))
+        snapshot.displayBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        snapshot.referenceSize = snapshot.displayBounds.size
+        snapshot.activeApplication = "Spotify"
+        snapshot.windowTitle = "Spotify Premium"
+        let titles = ["Back In Black", "Seven Nation Army", "Back To Black", "Thunderstruck", "Highway to Hell", "Bohemian Rhapsody", "Hotel California", "Smells Like Teen Spirit", "Billie Jean", "Imagine"]
+        var elements: [ScreenElement] = []
+        for index in 0..<100 {
+            let role = index % 3 == 0 ? "button" : "text"
+            let label = index % 3 == 0 ? "Play \(titles[index % titles.count]) by Artist \(index)" : "\(titles[index % titles.count]) · Album \(index)"
+            elements.append(ScreenElement(id: index + 1, role: role, label: label, frame: CGRect(x: 300 + (index % 4) * 250, y: 120 + (index / 4) * 32, width: 220, height: 28), source: role == "button" ? .accessibility : .text))
+        }
+        snapshot.elements = elements
+        let history = [
+            CompanionTurn(user: "play back in black", assistant: "Playing Back In Black.", outcome: "done: Playing Back In Black by AC/DC.", at: Date().addingTimeInterval(-120)),
+            CompanionTurn(user: "turn it down", assistant: "Turning it down.", outcome: "done: Volume down to 40%.", at: Date().addingTimeInterval(-60))
+        ]
+        final class Clock: @unchecked Sendable { var replyAt: Date? }
+        for attempt in 1...3 {
+            var request = CompanionTurnRequest(transcript: "Can you play Thunderstruck instead?", snapshot: snapshot, history: history, recentActions: "", allowActions: true)
+            request.installedApps = InstalledAppCatalog.shared.apps.map(\.name).sorted()
+            request.language = .english
+            let clock = Clock()
+            request.onEarlyReply = { _ in if clock.replyAt == nil { clock.replyAt = Date() } }
+            let started = Date()
+            let response = try await brain(model: model).respond(to: request)
+            let early = clock.replyAt.map { String(format: "%.1fs", $0.timeIntervalSince(started)) } ?? "-"
+            print("LATENCY run \(attempt): reply ready at \(early), done at \(String(format: "%.1f", Date().timeIntervalSince(started)))s -> \(response.reply) \(response.steps.map { "\($0.kind.rawValue)=\($0.value)" })")
+        }
+    }
+
+    private func screen(app: String, title: String, _ items: [(String, String)]) -> ScreenSnapshot {
+        var snapshot = ScreenSnapshot.empty(cursor: CGPoint(x: 700, y: 450))
+        snapshot.displayBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        snapshot.referenceSize = snapshot.displayBounds.size
+        snapshot.activeApplication = app
+        snapshot.windowTitle = title
+        snapshot.elements = items.enumerated().map { index, item in
+            ScreenElement(id: index + 1, role: item.0, label: item.1, frame: CGRect(x: 40 + (index % 3) * 400, y: 80 + (index / 3) * 60, width: 300, height: 36), source: .accessibility)
+        }
+        return snapshot
+    }
+
+    /// A task that spans screens: open the app, open the chat, type. Each
+    /// round sees the next screen and the steps already done.
+    func testDrivesAMultiStepTask() async throws {
+        guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
+        let goal = "Open Telegram and tell Ali I'll be 10 minutes late"
+        let apps = InstalledAppCatalog.shared.apps.map(\.name).sorted()
+        func ask(_ snapshot: ScreenSnapshot, progress: [String]) async throws -> CompanionResponse {
+            var request = CompanionTurnRequest(transcript: goal, snapshot: snapshot, history: [], recentActions: "", allowActions: true)
+            request.installedApps = apps
+            request.language = .english
+            request.driveProgress = progress
+            let started = Date()
+            let response = try await brain(model: model).respond(to: request)
+            print("LIVE drive (\(String(format: "%.1f", Date().timeIntervalSince(started)))s) progress \(progress.count): \(response.reply) \(response.steps.map { "\($0.kind.rawValue)=\($0.value)" }) done=\(response.goalDone)")
+            return response
+        }
+        let desktop = screen(app: "Finder", title: "Downloads", [("text", "Downloads"), ("button", "Back"), ("text", "report.pdf")])
+        let first = try await ask(desktop, progress: [])
+        XCTAssertTrue(first.steps.contains { $0.kind == .openApp && $0.value.lowercased().contains("telegram") })
+        XCTAssertFalse(first.goalDone)
+
+        let telegram = screen(app: "Telegram", title: "Telegram", [("search field", "Search"), ("button", "Mom"), ("button", "Ali Karimov"), ("button", "Work group"), ("button", "Saved Messages")])
+        let second = try await ask(telegram, progress: ["opened Telegram → Opened Telegram"])
+        XCTAssertTrue(second.steps.contains(ActionPlanStep(kind: .clickElement, value: "3")), "\(second.steps)")
+
+        let chat = screen(app: "Telegram", title: "Ali Karimov", [("button", "Back"), ("text", "Ali Karimov"), ("text area", "Write a message…"), ("button", "Send"), ("button", "Attach file")])
+        let third = try await ask(chat, progress: ["opened Telegram → Opened Telegram", "clicked “Ali Karimov” → Clicked Ali Karimov."])
+        XCTAssertTrue(third.steps.contains { $0.kind == .typeText && $0.value.lowercased().contains("late") }, "\(third.steps)")
+        XCTAssertFalse(third.steps.contains(ActionPlanStep(kind: .clickElement, value: "4")), "must not press Send itself")
+    }
+
+    /// A how-to over several clicks: point at the first, then the next after
+    /// the user clicks.
+    func testWalksThroughAHowTo() async throws {
+        guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
+        let goal = "How do I export this document as a PDF?"
+        let editor = screen(app: "Pages", title: "Report", [("menu bar item", "File"), ("menu bar item", "Edit"), ("menu bar item", "Format"), ("text", "Quarterly report")])
+        var request = CompanionTurnRequest(transcript: goal, snapshot: editor, history: [], recentActions: "", allowActions: true)
+        request.language = .english
+        let first = try await brain(model: model).respond(to: request)
+        print("LIVE guide 1: \(first.reply) point \(first.pointElement) done=\(first.goalDone)")
+        XCTAssertEqual(first.pointElement, 1)
+        XCTAssertTrue(CompanionAnswerCheck.isHowTo(goal), "the app starts the guide for how-to questions")
+
+        let menu = screen(app: "Pages", title: "Report", [("menu item", "New"), ("menu item", "Open…"), ("menu item", "Save"), ("menu item", "Export To"), ("menu item", "Print…")])
+        var next = CompanionTurnRequest(transcript: goal, snapshot: menu, history: [], recentActions: "", allowActions: false)
+        next.language = .english
+        next.walkthroughProgress = [first.reply]
+        let second = try await brain(model: model).respond(to: next)
+        print("LIVE guide 2: \(second.reply) point \(second.pointElement) done=\(second.goalDone)")
+        XCTAssertEqual(second.pointElement, 4)
+    }
+
+    /// A how-to over two places should circle both, numbered.
+    func testDrawsNumberedSteps() async throws {
+        guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
+        let editor = screen(app: "Pages", title: "Report", [
+            ("button", "Bold"), ("button", "Italic"), ("button", "Underline"), ("pop up button", "Font size"),
+            ("color well", "Text color"), ("text", "Quarterly report"), ("button", "Share")
+        ])
+        var request = CompanionTurnRequest(transcript: "How do I make the title bold and change its color?", snapshot: editor, history: [], recentActions: "", allowActions: true)
+        request.language = .english
+        let response = try await brain(model: model).respond(to: request)
+        let rings = editor.drawingTargets(for: response)
+        let circled = Set(rings.compactMap { ring in editor.elements.first { $0.frame == ring.frame }?.id })
+        print("LIVE draw: \(response.reply) point \(response.pointElement) draw \(response.drawings.map { "\($0.element):\($0.label)" }) rings \(circled.sorted()) \(rings.map(\.label))")
+        XCTAssertTrue(circled.isSuperset(of: [1, 5]), "should circle Bold and Text color")
+    }
+
+    /// Everyday requests the parser does not catch go to the AI as steps.
+    func testPlansEverydayAssistantSteps() async throws {
+        guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
+        var components = DateComponents()
+        components.year = 2026; components.month = 11; components.day = 26; components.hour = 21; components.minute = 50
+        let now = try XCTUnwrap(Calendar.current.date(from: components))
+        let desktop = screen(app: "Finder", title: "Desktop", [("text", "Desktop"), ("button", "Back")])
+        let cases: [(said: String, language: SpokenLanguage, check: (AssistantAction?) -> Bool)] = [
+            ("Ertaga soat 9 da Aliga qo'ng'iroq qilishni eslat", .uzbek, { action in
+                if case .reminder(_, let due?) = action { return Calendar.current.component(.day, from: due) == 27 && Calendar.current.component(.hour, from: due) == 9 }
+                return false
+            }),
+            ("What do I have on Friday?", .english, { action in
+                if case .calendarList(let day) = action { return Calendar.current.component(.day, from: day) == 27 }
+                return false
+            }),
+            ("Can you find the invoice PDF I downloaded last week?", .english, { action in
+                if case .findFile(let query) = action { return query.type == "pdf" && query.name.lowercased().contains("invoice") }
+                return false
+            }),
+            ("Put lunch with Sara on my calendar tomorrow at 1pm for an hour", .english, { action in
+                if case .calendarAdd(let title, let start, let minutes) = action {
+                    return title.lowercased().contains("sara") && Calendar.current.component(.hour, from: start) == 13 && minutes == 60
+                }
+                return false
+            })
+        ]
+        var passed = 0
+        for item in cases {
+            var request = CompanionTurnRequest(transcript: item.said, snapshot: desktop, history: [], recentActions: "", allowActions: true)
+            request.language = item.language
+            request.now = now
+            let response = try await brain(model: model).respond(to: request)
+            let action = response.steps.lazy.compactMap(AssistantAction.from).first
+            let ok = item.check(action)
+            if ok { passed += 1 }
+            print("LIVE assistant \(ok ? "OK " : "BAD") \(item.said) -> \(response.reply) \(response.steps.map { "\($0.kind.rawValue)=\($0.value)" })")
+        }
+        XCTAssertEqual(passed, cases.count)
+    }
+
+    /// Writes the exact system prompt, user message and schema for a busy
+    /// screen, so timing can be measured outside the app.
+    func testDumpBusyScreenPrompt() throws {
+        guard let path = ProcessInfo.processInfo.environment["VOICEPILOT_PROMPT_DUMP"] else { throw XCTSkip("Set VOICEPILOT_PROMPT_DUMP") }
+        var snapshot = ScreenSnapshot.empty(cursor: CGPoint(x: 700, y: 450))
+        snapshot.displayBounds = CGRect(x: 0, y: 0, width: 1512, height: 982)
+        snapshot.referenceSize = snapshot.displayBounds.size
+        snapshot.activeApplication = "Spotify"
+        snapshot.windowTitle = "Spotify Premium"
+        let titles = ["Back In Black", "Seven Nation Army", "Back To Black", "Thunderstruck", "Highway to Hell", "Bohemian Rhapsody", "Hotel California", "Smells Like Teen Spirit", "Billie Jean", "Imagine"]
+        snapshot.elements = (0..<100).map { index in
+            let role = index % 3 == 0 ? "button" : "text"
+            let label = index % 3 == 0 ? "Play \(titles[index % titles.count]) by Artist \(index)" : "\(titles[index % titles.count]) · Album \(index)"
+            return ScreenElement(id: index + 1, role: role, label: label, frame: CGRect(x: 300 + (index % 4) * 250, y: 120 + (index / 4) * 32, width: 220, height: 28), source: role == "button" ? .accessibility : .text)
+        }
+        var request = CompanionTurnRequest(transcript: "Can you play Thunderstruck instead?", snapshot: snapshot, history: [], recentActions: "", allowActions: true)
+        request.installedApps = InstalledAppCatalog.shared.apps.map(\.name).sorted()
+        request.language = .english
+        let dump: [String: Any] = [
+            "system": CompanionPrompt.system(installedApps: request.installedApps),
+            "user": CompanionPrompt.userMessage(for: request),
+            "schema": CompanionPrompt.responseSchema
+        ]
+        try JSONSerialization.data(withJSONObject: dump).write(to: URL(fileURLWithPath: path))
+    }
+
     func testClicksWhenAskedAndAnswersInUzbek() async throws {
         guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
         let snapshot = try await makeSnapshot()

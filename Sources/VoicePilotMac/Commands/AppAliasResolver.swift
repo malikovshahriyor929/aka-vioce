@@ -44,6 +44,10 @@ struct AppAliasResolver {
         "photos": "Photos",
         "rasmlar": "Photos",
         "preview": "Preview",
+        "camera": "Photo Booth",
+        "kamera": "Photo Booth",
+        "kamerani": "Photo Booth",
+        "webcam": "Photo Booth",
         "onedesk": "OneDesk",
         "one desk": "OneDesk",
         "onedeskni": "OneDesk",
@@ -57,8 +61,25 @@ struct AppAliasResolver {
     static func resolve(_ rawName: String) -> String? {
         let normalized = StringNormalizer.normalize(rawName)
         guard !normalized.isEmpty else { return nil }
-        return aliases[normalized] ?? normalized.capitalized
+        if let alias = aliases[normalized] { return alias }
+        // Uzbek endings: "spotifyni", "telegram'ga" name the same app.
+        for stem in PhoneticMatch.uzbekForms(normalized).dropFirst() {
+            if let alias = aliases[stem] { return alias }
+        }
+        // Any installed app, even when misheard ("spotfay", "tiligram").
+        if let match = InstalledAppCatalog.shared.bestMatch(for: normalized) {
+            return match.app.name
+        }
+        // Well-known apps even before they are installed.
+        if let match = knownAppCatalog.bestMatch(for: normalized) {
+            return match.app.name
+        }
+        return normalized.capitalized
     }
+
+    private static let knownAppCatalog = InstalledAppCatalog(
+        apps: Set(aliases.values).sorted().map { .init(name: $0, url: URL(fileURLWithPath: "/Applications/\($0).app")) }
+    )
 
     static func canonicalKey(for displayName: String) -> String {
         StringNormalizer.normalize(displayName)

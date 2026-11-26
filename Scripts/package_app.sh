@@ -73,6 +73,18 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <string>VoicePilot Mac uses the microphone only while listening for your voice commands.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>VoicePilot Mac converts your spoken commands into text so it can perform the actions you request.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>VoicePilot Mac reads your calendar and adds events when you ask, for example "what's on my calendar today?".</string>
+    <key>NSCalendarsUsageDescription</key>
+    <string>VoicePilot Mac reads your calendar and adds events when you ask, for example "what's on my calendar today?".</string>
+    <key>NSRemindersFullAccessUsageDescription</key>
+    <string>VoicePilot Mac adds reminders when you ask, for example "remind me to call mom at 5".</string>
+    <key>NSRemindersUsageDescription</key>
+    <string>VoicePilot Mac adds reminders when you ask, for example "remind me to call mom at 5".</string>
+    <key>NSContactsUsageDescription</key>
+    <string>VoicePilot Mac learns your contacts' names so it hears them right when you say them, for example "message Dilnoza". Names stay on this Mac.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>VoicePilot Mac controls apps such as Spotify and Music when you ask it to play, pause, or skip.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>VoicePilot Mac reads visible interface content to find and operate the controls you request.</string>
     <key>ITSAppUsesNonExemptEncryption</key>
@@ -105,10 +117,14 @@ if [ "$RELEASE_SIGNING" = "1" ]; then
   esac
 fi
 
+ENTITLEMENTS="$ROOT_DIR/Scripts/VoicePilotMac.entitlements"
 if [ "$SIGNING_IDENTITY" = "-" ]; then
   codesign --force --sign - "$APP_DIR"
+elif [ "$RELEASE_SIGNING" = "1" ]; then
+  codesign --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp --entitlements "$ENTITLEMENTS" "$APP_DIR"
 else
-  codesign --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp "$APP_DIR"
+  # Development identity: hardened runtime like release, no timestamp server.
+  codesign --force --sign "$SIGNING_IDENTITY" --options runtime --timestamp=none --entitlements "$ENTITLEMENTS" "$APP_DIR"
 fi
 
 codesign --verify --deep --strict --verbose=2 "$APP_DIR"

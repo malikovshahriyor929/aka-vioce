@@ -88,6 +88,10 @@ final class CommandRouter {
             result = await spotify.play(query: query, appLauncher: appLauncher)
         case .mediaControl(let command):
             result = spotify.control(command)
+        case .volume(let value):
+            result = VolumeController.apply(value)
+        case .assistant(let action):
+            result = await PersonalAssistant.shared.perform(action)
         case .browserTabs(let command):
             if let blocked = accessibilityRequiredResult() {
                 result = blocked
@@ -152,6 +156,15 @@ final class CommandRouter {
                 result = await route(.composeEmail(draft), rawText: rawText)
             case .playMedia:
                 result = await route(.playMedia(step.value), rawText: rawText)
+            case .volume:
+                result = VolumeController.apply(step.value)
+            case .explain, .research, .sendMessage:
+                result = .failed("Explaining, research and messages need the companion (hold Control + Option and ask).")
+            case .timer, .reminder, .calendar, .findFile:
+                guard let action = AssistantAction.from(step) else {
+                    return .failed("I couldn't understand that \(step.kind.rawValue) request: \(step.value)")
+                }
+                result = await PersonalAssistant.shared.perform(action)
             case .mediaControl:
                 guard let command = MediaCommand(rawValue: step.value.lowercased()) else {
                     return .failed("AI requested an unsupported media control: \(step.value)")

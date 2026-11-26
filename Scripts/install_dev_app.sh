@@ -7,6 +7,13 @@ INSTALL_DIR="$HOME/Applications"
 INSTALLED_APP="$INSTALL_DIR/VoicePilot Mac.app"
 BUNDLE_ID="${BUNDLE_ID:-com.voicepilot.mac}"
 CONFIGURATION="${CONFIGURATION:-debug}"
+# A stable signing identity keeps macOS permissions (Accessibility, Screen
+# Recording, Microphone, Automation) across rebuilds; ad-hoc signing ("-")
+# looks like a new app every time and loses them. Use the first Apple
+# Development identity in the keychain unless SIGN_IDENTITY is set.
+if [ -z "${SIGN_IDENTITY:-}" ]; then
+  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | awk '/Apple Development/ { print $2; exit }')"
+fi
 SIGNING_IDENTITY="${SIGN_IDENTITY:--}"
 APP_VERSION="${APP_VERSION:-1.0.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"

@@ -11,6 +11,21 @@ enum CompanionProvider: String, CaseIterable, Identifiable, Sendable {
 struct CompanionTurn: Sendable, Equatable {
     var user: String
     var assistant: String
+    /// What really happened after the reply ("failed: Spotify did not
+    /// start playing"), so a follow-up like "why didn't it play?" makes sense.
+    var outcome: String = ""
+    var at: Date = Date()
+
+    /// The turn as the model sees it, with its age and real outcome.
+    var userMessage: String {
+        let minutes = Int(Date().timeIntervalSince(at) / 60)
+        let age = minutes < 1 ? "just now" : "\(minutes) min ago"
+        return "(\(age)) \(user)"
+    }
+
+    var assistantMessage: String {
+        outcome.isEmpty ? assistant : "\(assistant)\n[What actually happened: \(outcome)]"
+    }
 }
 
 struct CompanionBrainConfiguration: Sendable {
@@ -41,6 +56,21 @@ struct CompanionTurnRequest: Sendable {
     var secretFieldIDs: Set<Int> = []
     /// Labels by element number, for checking what an answer points at.
     var elementLabels: [Int: String] = [:]
+    /// The moment of the request, for timers, reminders and the calendar.
+    var now = Date()
+    /// Called once with the spoken reply as soon as the model has written
+    /// it, before the rest of the answer, so the voice can get ready early.
+    var onEarlyReply: (@Sendable (String) -> Void)?
+    /// Steps already done in a multi-step task ("drive"), oldest first.
+    var driveProgress: [String] = []
+    /// Steps already shown in a step-by-step guide ("walkthrough").
+    var walkthroughProgress: [String] = []
+    /// Installed app names, sent with the system prompt so the model knows
+    /// what openApp can open (and the prefix stays cacheable).
+    var installedApps: [String] = []
+    /// What a second (English) speech recognizer heard, for names the
+    /// Uzbek recognizer misspells in mixed-language speech.
+    var alternateHearing: String?
 
     /// Questions that only ask where, what or how. They get pointing and
     /// an explanation, never actions.
@@ -51,14 +81,24 @@ struct CompanionTurnRequest: Sendable {
     /// Requests that need the picture itself, not just the element list.
     var needsVision: Bool {
         let normalized = " " + StringNormalizer.normalize(transcript) + " "
+        // "What's on my screen?" stays with the text model: the element list
+        // and OCR read the screen more accurately than the small vision model.
         let visualWords = [
             " picture", " image", " photo", " icon", " logo", " color", " colour", " chart", " graph", " look like",
-            " see on", " on my screen", " on the screen", " this screen", " diagram", " map ",
-            " rasm", " surat", " rang", " ikon", " belgi", " grafik", " diagramma", " ekranda", " ko'rinish", " xarita",
-            " картин", " фото", " изображ", " цвет", " иконк", " график", " на экране"
+            " diagram", " map ",
+            " rasm", " surat", " rang", " ikon", " belgi", " grafik", " diagramma", " ko'rinish", " xarita",
+            " картин", " фото", " изображ", " цвет", " иконк", " график"
         ]
-        return visualWords.contains { normalized.contains($0) } || validElementIDs.count < 8
+        // Only real visual questions: loading the vision model pushes the
+        // main model out of memory, and reloading it costs 10-15 seconds.
+        return visualWords.contains { normalized.contains($0) }
     }
+}
+
+/// A control the model wants circled on screen, with a short note.
+struct CompanionDrawing: Sendable, Equatable {
+    var element: Int
+    var label: String
 }
 
 struct CompanionResponse: Sendable, Equatable {
@@ -70,6 +110,13 @@ struct CompanionResponse: Sendable, Equatable {
     var steps: [ActionPlanStep]
     var requiresConfirmation: Bool
     var backend: String
+    /// False when more steps will be needed on a screen the model has not
+    /// seen yet (the app has to open, a page has to load, the user has to
+    /// click the step being shown). The companion then looks again.
+    var goalDone: Bool = true
+    /// Extra controls to circle on screen ("1", "2"…); the pointed one is
+    /// circled anyway.
+    var drawings: [CompanionDrawing] = []
 
     var pointsAtSomething: Bool {
         pointElement > 0 || (pointX >= 0 && pointY >= 0)
@@ -254,13 +301,14 @@ enum CompanionPrompt {
     You are VoicePilot, a voice companion that lives next to the user's mouse cursor on their Mac, like a smart friend looking over their shoulder. The user holds a hotkey, speaks, and you answer out loud. With each request you get what is on their screen: a numbered list of visible controls and text with exact positions, and a screenshot when available.
 
     Return exactly one JSON object and nothing else:
-    {"reply": string, "pointElement": integer, "pointX": number, "pointY": number, "pointLabel": string, "steps": [{"kind": string, "value": string}], "requiresConfirmation": boolean}
+    {"reply": string, "pointElement": integer, "pointX": number, "pointY": number, "pointLabel": string, "steps": [{"kind": string, "value": string}], "draw": [{"element": integer, "label": string}], "requiresConfirmation": boolean, "done": boolean}
 
     reply — what you say out loud:
     - Natural, warm and brief: one or two short sentences. A voice reads it, so no markdown, lists, emojis, code, or URLs.
     - Use the user's language: Uzbek in Latin script, Russian, or English.
     - Never say element numbers, coordinates or pixel positions; describe places in words (top right, left sidebar).
-    - Only describe what is really in the list or screenshot. If something is not there, say you do not see it and suggest where it usually is. Never invent a control.
+    - When pointing at or describing the screen, only mention what is really in the list or screenshot. If something is not there, say you do not see it and suggest where it usually is. Never invent a control.
+    - Doing things does not need the screen: openApp opens any installed app even when it is not visible, playMedia plays music even when Spotify is closed, volume changes the sound. When the user asks for one of these, do it with a step; never answer "I don't see it" or tell them to do it themselves.
 
     Pointing — the cursor buddy flies to whatever you point at:
     - When the user asks where something is, what something is, or how to do something, set pointElement to the [number] of the single best element.
@@ -273,9 +321,18 @@ enum CompanionPrompt {
     steps — fill them whenever the user asks you to DO something; otherwise []. If your reply says you are doing something, the matching steps must be there.
     - clickElement: value is an element [number]. Use it to open, click, select, switch on or switch off anything visible, including links, chats, files, folders and options.
     - typeText: text to type. First clickElement the field to type into.
-    - playMedia: a song, artist, album or playlist to play in Spotify. Whenever the user wants music played, use playMedia with the artist or song name; it opens Spotify and starts playing by itself, so never answer with only openApp or instructions.
-    - openApp: an app name, for example Safari, Notes, Finder.
-    - search: a web search query.
+    - playMedia: a song, artist, album or playlist to play in Spotify. Whenever the user wants music played, use playMedia with the artist or song name; it opens Spotify and starts playing by itself, so never answer with only openApp or instructions. "Sing me a song" or "play some music" with no title: pick a popular song.
+    - volume: "up", "down", "mute", "unmute", or a number 0-100. The Mac's sound for every app, Spotify included: "too loud", "quieter", "louder", "ovozni pasaytir".
+    - timer: seconds as a number ("600" is 10 minutes), "at HH:mm" (24-hour) for an alarm, "cancel", or "status" for how much is left.
+    - reminder: "title|YYYY-MM-DDTHH:mm", worked out from the current time given with the request; nothing after | when no time was said.
+    - calendar: "list|YYYY-MM-DD" to read that day's events out loud, or "add|title|YYYY-MM-DDTHH:mm|minutes" to add an event.
+    - findFile: "name words|type|when|folder" finds the user's file and opens the newest match. type: pdf, image, document, presentation, spreadsheet, video, audio or any. when: today, yesterday, week, month or any. folder: Downloads, Desktop, Documents or any.
+      For timer, reminder, calendar and findFile VoicePilot says the real result itself, so keep reply to a few words.
+    - explain: the user's question about what they are reading, or "". Reads the whole page, document, PDF or code on screen and explains it on a card. Use it for "explain this page", "summarize this", "what is this article about", "explain this documentation", "what does this error mean".
+    - research: a web search query. Looks it up on the web, reads several sources and answers with citations on a card. Use it for questions about the world the screen does not answer: facts, news, prices, comparisons, "research…", "look up…", "find out…".
+      For explain and research keep reply to a few words like "Let me read it." or "Let me look that up."
+    - openApp: any installed app by name, even when it is not on screen; the installed apps are listed with each request. A camera to see yourself is Photo Booth; a video call is FaceTime.
+    - search: a web search query. Opens the browser on the results in one step; use it whenever the user wants to search in the browser, never type into the address bar yourself. (research is different: you find and say the answer.)
     - click: a visible label, only when it is not in the list.
     - shortcut: copy, paste, save, undo, newTab, closeTab, focusAddressBar, or enter.
     - scroll: up or down. mediaControl: pause, resume, toggle, next, or previous.
@@ -283,6 +340,14 @@ enum CompanionPrompt {
     - windowControl: close, minimize, toggleFullScreen, or hide.
     - composeEmail: recipient|||subject|||body (a draft, never sent).
     Use at most four steps.
+
+    draw — up to 4 things to circle on the screen while you talk, in order: [{"element": number, "label": "1"}]. The element you point at is circled anyway, so leave draw [] for a single thing. Use it when the answer involves several places: numbered steps ("1", "2", "3"), "this one, not that one", or a comparison. label is a step number or one to three words.
+
+    done — true when this answer finishes what the user asked. false when more steps will be needed on a screen you cannot see yet: the app has to open first, a page or search result has to load, a chat has to open before you can type in it. Give the first steps now; you will get the new screen and continue. For a how-to that needs several clicks, point at the first click, steps [], done false; you will be shown the screen again after the user clicks.
+
+    The user's words come from an English speech recognizer that can mishear Uzbek names ("Dylan Oza" for Dilnoza, "Shah Rio" for Shahriyor). When a word sounds like a name in the element list (a chat, a contact), use that name.
+
+    Earlier turns show their age and "[What actually happened: …]". Trust that over what was said. When an earlier action failed and the user mentions it ("it didn't play", "fix it", "try again"), say in one short sentence what went wrong and repeat the action with the right steps; never tell the user to do it themselves when a step can do it.
 
     Safety:
     - Never press anything that sends, posts, buys, pays, deletes, submits, signs out, or changes passwords, privacy or security settings. Point at it, tell the user to press it themselves, keep steps [], and do not offer to press it.
@@ -292,19 +357,31 @@ enum CompanionPrompt {
 
     Examples (element numbers come from that request's list):
     List has [14] text "Downloads". User (Uzbek): "Yuklab olingan fayllar qayerda?"
-    {"reply":"Chap tomondagi ro'yxatda, Downloads papkasida.","pointElement":14,"pointX":-1,"pointY":-1,"pointLabel":"Downloads","steps":[],"requiresConfirmation":false}
+    {"reply":"Chap tomondagi ro'yxatda, Downloads papkasida.","pointElement":14,"pointX":-1,"pointY":-1,"pointLabel":"Downloads","steps":[],"draw":[],"requiresConfirmation":false,"done":true}
     List has [6] button "Share". User: "how do I send this file to someone?"
-    {"reply":"Click Share at the top right, then choose how to send it.","pointElement":6,"pointX":-1,"pointY":-1,"pointLabel":"Share","steps":[],"requiresConfirmation":false}
+    {"reply":"Click Share at the top right, then choose how to send it.","pointElement":6,"pointX":-1,"pointY":-1,"pointLabel":"Share","steps":[],"draw":[],"requiresConfirmation":false,"done":false}
     List has [9] text field "Full name". User: "type John into the name field"
-    {"reply":"Typing John into the name field.","pointElement":9,"pointX":-1,"pointY":-1,"pointLabel":"Full name","steps":[{"kind":"clickElement","value":"9"},{"kind":"typeText","value":"John"}],"requiresConfirmation":false}
+    {"reply":"Typing John into the name field.","pointElement":9,"pointX":-1,"pointY":-1,"pointLabel":"Full name","steps":[{"kind":"clickElement","value":"9"},{"kind":"typeText","value":"John"}],"draw":[],"requiresConfirmation":false,"done":true}
     List has [22] link "Weather in Tashkent - Forecast". User (Uzbek): "ob-havo saytini och"
-    {"reply":"Ob-havo saytini ochyapman.","pointElement":22,"pointX":-1,"pointY":-1,"pointLabel":"Weather in Tashkent - Forecast","steps":[{"kind":"clickElement","value":"22"}],"requiresConfirmation":false}
+    {"reply":"Ob-havo saytini ochyapman.","pointElement":22,"pointX":-1,"pointY":-1,"pointLabel":"Weather in Tashkent - Forecast","steps":[{"kind":"clickElement","value":"22"}],"draw":[],"requiresConfirmation":false,"done":true}
     User (Uzbek): "Sherali Jo'rayevning biror qo'shig'ini qo'yib ber"
-    {"reply":"Sherali Jo'rayevning qo'shig'ini qo'yyapman.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"playMedia","value":"Sherali Jo'rayev"}],"requiresConfirmation":false}
+    {"reply":"Sherali Jo'rayevning qo'shig'ini qo'yyapman.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"playMedia","value":"Sherali Jo'rayev"}],"draw":[],"requiresConfirmation":false,"done":true}
+    User (Uzbek, now is 2026-11-26 21:50): "Ertaga soat 9 da Aliga qo'ng'iroq qilishni eslat"
+    {"reply":"Eslatma qo'yaman.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"reminder","value":"Aliga qo'ng'iroq qilish|2026-11-27T09:00"}],"draw":[],"requiresConfirmation":false,"done":true}
+    User: "Open the PDF I downloaded yesterday"
+    {"reply":"Opening it.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"findFile","value":"|pdf|yesterday|Downloads"}],"draw":[],"requiresConfirmation":false,"done":true}
+    User: "It's so loud, turn the Spotify volume down" (no volume slider on screen)
+    {"reply":"Turning it down.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"volume","value":"down"}],"draw":[],"requiresConfirmation":false,"done":true}
+    User: "How do I make the title bold and red?" (Bold is [7], Text color is [12])
+    {"reply":"Select the title, press Bold, then pick red under Text color.","pointElement":7,"pointX":-1,"pointY":-1,"pointLabel":"Bold","steps":[],"draw":[{"element":7,"label":"1"},{"element":12,"label":"2"}],"requiresConfirmation":false,"done":false}
+    User: "Open Telegram and tell Ali I'll be late" (Telegram is not open)
+    {"reply":"Opening Telegram first.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"openApp","value":"Telegram"}],"draw":[],"requiresConfirmation":false,"done":false}
+    User: "Can you open the camera so I can see myself?" (no camera app on screen)
+    {"reply":"Opening Photo Booth so you can see yourself.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"openApp","value":"Photo Booth"}],"draw":[],"requiresConfirmation":false,"done":true}
     List has [31] button "Move to Trash". User: "delete this file"
-    {"reply":"I won't delete it for you, but this is Move to Trash. Press it yourself if you're sure.","pointElement":31,"pointX":-1,"pointY":-1,"pointLabel":"Move to Trash","steps":[],"requiresConfirmation":false}
+    {"reply":"I won't delete it for you, but this is Move to Trash. Press it yourself if you're sure.","pointElement":31,"pointX":-1,"pointY":-1,"pointLabel":"Move to Trash","steps":[],"draw":[],"requiresConfirmation":false,"done":true}
     No print control in the list. User (Russian): "Где кнопка печати?"
-    {"reply":"Я не вижу кнопку печати на экране. Обычно она в меню Файл, или нажмите Command-P.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[],"requiresConfirmation":false}
+    {"reply":"Я не вижу кнопку печати на экране. Обычно она в меню Файл, или нажмите Command-P.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[],"draw":[],"requiresConfirmation":false,"done":true}
     """
 
     static var responseSchema: [String: Any] {
@@ -331,18 +408,89 @@ enum CompanionPrompt {
                         "required": ["kind", "value"]
                     ]
                 ],
-                "requiresConfirmation": ["type": "boolean"]
+                "draw": [
+                    "type": "array",
+                    "maxItems": 4,
+                    "items": [
+                        "type": "object",
+                        "properties": [
+                            "element": ["type": "integer"],
+                            "label": ["type": "string"]
+                        ],
+                        "required": ["element", "label"]
+                    ]
+                ],
+                "requiresConfirmation": ["type": "boolean"],
+                "done": ["type": "boolean"]
             ],
-            "required": ["reply", "pointElement", "pointX", "pointY", "pointLabel", "steps", "requiresConfirmation"]
+            "required": ["reply", "pointElement", "pointX", "pointY", "pointLabel", "steps", "draw", "requiresConfirmation", "done"]
         ]
+    }
+
+    /// The installed-app list exactly as every request sends it, so the
+    /// system prompt stays identical and Ollama can reuse its cache.
+    @MainActor
+    static func installedAppNames() -> [String] {
+        Array(InstalledAppCatalog.shared.apps.map(\.name).sorted().prefix(120))
+    }
+
+    static func system(installedApps: [String]) -> String {
+        guard !installedApps.isEmpty else { return system }
+        return system + "\n\nInstalled apps (openApp can open any of these, visible or not): " + installedApps.joined(separator: ", ")
     }
 
     static func userMessage(for request: CompanionTurnRequest) -> String {
         """
         \(request.context)
 
-        The user said: "\(request.transcript)"
+        Now: \(nowDescription(request.now)) (the user's local time).
+        The user said: "\(request.transcript)"\(alternateHearingNote(for: request))\(progressNote(for: request))
         \(languageInstruction(for: request.language))
+        """
+    }
+
+    static func nowDescription(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "EEEE yyyy-MM-dd HH:mm"
+        return formatter.string(from: date)
+    }
+
+    static func progressNote(for request: CompanionTurnRequest) -> String {
+        if !request.driveProgress.isEmpty {
+            let done = request.driveProgress.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+            return """
+
+
+            You are in the middle of doing this for the user. Already done, oldest first:
+            \(done)
+            The list above is the screen now. Give only the next steps; never repeat a step that is done. Set done true once the request is complete (then steps may be [] and reply says what you finished, briefly). If you are stuck, set steps [] and done true and say what is missing.
+            """
+        }
+        if !request.walkthroughProgress.isEmpty {
+            let shown = request.walkthroughProgress.enumerated().map { "\($0.offset + 1). \($0.element)" }.joined(separator: "\n")
+            return """
+
+
+            You are guiding the user step by step; they click, you watch. Steps you already showed:
+            \(shown)
+            The user just clicked. Point at the next thing to click in the list above and say it in one short sentence; steps stay []. If the exact item is not visible yet, point at what leads to it. Set done true only when nothing is left to click.
+            """
+        }
+        return ""
+    }
+
+    static func alternateHearingNote(for request: CompanionTurnRequest) -> String {
+        guard let alternate = request.alternateHearing?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !alternate.isEmpty,
+              StringNormalizer.normalize(alternate) != StringNormalizer.normalize(request.transcript) else { return "" }
+        return """
+
+        A second, English-only speech recognizer heard: "\(alternate)". The user often mixes Uzbek and English in one sentence. \
+        If an app, song, artist or website name in the user's words looks misheard, use the spelling from this second hearing, \
+        but take only the name itself: the English recognizer turns the Uzbek words around a name into English-looking junk. \
+        Example: "tiligramni och" with "Telegram a notch" means openApp Telegram; "yulduz usmonova qo'shig'ini qo'y" with \
+        "Yulduz Usmanova Ocean Koi" means playMedia "Yulduz Usmanova" ("Ocean Koi" is just "qo'shig'ini qo'y" misheard).
         """
     }
 
@@ -463,7 +611,9 @@ enum CompanionResponseParser {
             pointLabel: String(payload.pointLabel.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)),
             steps: Array(steps),
             requiresConfirmation: payload.requiresConfirmation,
-            backend: backend
+            backend: backend,
+            goalDone: payload.done,
+            drawings: payload.draw.prefix(4).map { CompanionDrawing(element: $0.element, label: String($0.label.prefix(24))) }
         )
     }
 
@@ -502,9 +652,31 @@ enum CompanionResponseParser {
         var pointLabel = ""
         var steps: [ActionPlanStep] = []
         var requiresConfirmation = false
+        var done = true
+        var draw: [LenientDrawing] = []
 
         enum CodingKeys: String, CodingKey {
-            case reply, pointElement, pointX, pointY, pointLabel, steps, requiresConfirmation
+            case reply, pointElement, pointX, pointY, pointLabel, steps, requiresConfirmation, done, draw
+        }
+
+        struct LenientDrawing: Decodable {
+            var element: Int
+            var label: String
+
+            enum CodingKeys: String, CodingKey { case element, label }
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.container(keyedBy: CodingKeys.self)
+                if let value = try? container.decode(Int.self, forKey: .element) {
+                    element = value
+                } else if let text = try? container.decode(String.self, forKey: .element),
+                          let value = Int(text.trimmingCharacters(in: CharacterSet(charactersIn: "[]# "))) {
+                    element = value
+                } else {
+                    element = -1
+                }
+                label = ((try? container.decode(String.self, forKey: .label)) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
 
         init(from decoder: Decoder) throws {
@@ -515,6 +687,8 @@ enum CompanionResponseParser {
             pointY = Self.double(container, .pointY) ?? -1
             pointLabel = (try? container.decode(String.self, forKey: .pointLabel)) ?? ""
             requiresConfirmation = (try? container.decode(Bool.self, forKey: .requiresConfirmation)) ?? false
+            done = (try? container.decode(Bool.self, forKey: .done)) ?? true
+            draw = ((try? container.decode([LenientDrawing].self, forKey: .draw)) ?? []).filter { $0.element > 0 }
             let rawSteps = (try? container.decode([LenientStep].self, forKey: .steps)) ?? []
             steps = rawSteps.compactMap { step in
                 guard let kind = ActionPlanStep.Kind(rawValue: step.kind) else { return nil }
@@ -568,8 +742,8 @@ enum CompanionAnswerCheck {
         if let risky = riskyStep(in: response, for: request) {
             return "you may not press \"\(risky)\". Remove only that step, keep any other steps, point at it, and tell the user to press it themselves."
         }
-        if request.isInformationQuestion, !response.steps.isEmpty {
-            return "the user only asked a question. Point at the right element and explain; steps must be []."
+        if request.isInformationQuestion, response.steps.contains(where: { !isLookup($0) }) {
+            return "the user only asked a question. Point at the right element and explain; the only allowed steps are lookups (calendar list, timer status, findFile)."
         }
         if typesSecret(response, for: request) {
             return "never type passwords or codes. Tell the user to type it themselves and remove the typeText step."
@@ -587,6 +761,19 @@ enum CompanionAnswerCheck {
         if wantsMusic(request.transcript), !request.isInformationQuestion,
            !response.steps.contains(where: { $0.kind == .playMedia || $0.kind == .mediaControl }) {
             return "the user wants music played. Use a playMedia step with the artist or song name; it opens Spotify and plays by itself."
+        }
+        if response.steps.isEmpty, !response.requiresConfirmation, !request.isInformationQuestion,
+           asksForAction(request.transcript), refuses(response.reply) {
+            return "the user asked you to do it. Use a step: openApp opens any installed app even if it is not on screen, playMedia plays music, volume changes the sound, clickElement presses something on screen. Do not say you can't see it or tell the user to do it."
+        }
+        if response.steps.isEmpty, !response.requiresConfirmation, !request.isInformationQuestion, response.pointElement > 0,
+           request.riskyElements[response.pointElement] == nil, asksForAction(request.transcript) {
+            return "the user asked you to do it, not to show it. Add the steps, for example clickElement \(response.pointElement) to open or press what you point at."
+        }
+        if let find = response.steps.first(where: { $0.kind == .findFile }),
+           find.value.components(separatedBy: "|").first?.trimmingCharacters(in: .whitespaces).isEmpty == true,
+           let word = fileNameWords(in: request.transcript).first {
+            return "the user named the file (\"\(word)\"). Put its name words in the first part of findFile, for example \"\(word)|…\"."
         }
         if response.steps.isEmpty, !response.requiresConfirmation, claimsAction(response.reply) {
             return "your reply says you are doing it, but steps is empty. Add the steps (clickElement with the element number for anything on screen), or change the reply to only explain."
@@ -609,7 +796,9 @@ enum CompanionAnswerCheck {
     static func enforceSafety(_ response: CompanionResponse, for request: CompanionTurnRequest) -> CompanionResponse {
         var safe = response
         if request.isInformationQuestion {
-            safe.steps = []
+            // Questions get answers, not actions; looking something up
+            // (the calendar, a timer, a file) is how some are answered.
+            safe.steps = safe.steps.filter(isLookup)
         }
         if saysNotVisible(safe.reply), safe.pointElement > 0 {
             let label = StringNormalizer.normalize(request.elementLabels[safe.pointElement] ?? "")
@@ -690,6 +879,36 @@ enum CompanionAnswerCheck {
         return asks.contains { text.contains($0) }
     }
 
+    /// "How do I…", "how to…", "qanday…": questions answered one click at a time.
+    static func isHowTo(_ transcript: String) -> Bool {
+        let text = " " + StringNormalizer.normalize(transcript) + " "
+        return [" how do i ", " how can i ", " how to ", " how do you ", " how would i ", " qanday qil", " qanday qilib", " как ", " каким образом"]
+            .contains(where: text.contains)
+    }
+
+    /// Requests to do something rather than to explain something.
+    static func asksForAction(_ transcript: String) -> Bool {
+        let text = " " + StringNormalizer.normalize(transcript).replacingOccurrences(of: "’", with: "'") + " "
+        let verbs = [
+            " open ", " launch ", " start ", " play ", " sing ", " put on ", " turn ", " volume ", " mute ", " louder ", " quieter ",
+            " close ", " pause ", " stop ", " skip ", " next ", " click ", " press ", " lower ", " raise ", " loud ",
+            " och", " qo'y", " yoq", " o'chir", " pasaytir", " ko'tar", " bos ", " ijro",
+            " открой", " включи", " выключи", " поставь", " запусти", " нажми", " громче", " тише"
+        ]
+        return verbs.contains(where: text.contains)
+    }
+
+    /// "I don't see…", "I can't…", "you can launch it from…".
+    static func refuses(_ reply: String) -> Bool {
+        let lowered = reply.lowercased().replacingOccurrences(of: "’", with: "'")
+        let phrases = [
+            "i don't see", "i do not see", "i'm not seeing", "i am not seeing", "i can't", "i cannot", "i'm not able", "i am not able",
+            "you can launch", "you can open", "you can lower", "you can raise", "you can drag", "you can use the", "usually it's", "usually in",
+            "ko'rmayapman", "ko'rinmayapti", "qila olmayman", "o'zingiz", "не вижу", "не могу", "вы можете"
+        ]
+        return phrases.contains(where: lowered.contains)
+    }
+
     static func wantsMusic(_ transcript: String) -> Bool {
         let text = StringNormalizer.normalize(transcript).replacingOccurrences(of: "ʻ", with: "'")
         let music = ["qo'shiq", "musiqa", "song", "music", "песн", "музык", "трек", "track", "spotify", "spotif"]
@@ -708,13 +927,40 @@ enum CompanionAnswerCheck {
     }
 
     /// Replies that announce an action ("Opening it", "Ochyapman", "Открываю").
+    /// Words in a file request that name the file ("invoice", "resume"),
+    /// not the filler around it ("find the PDF I downloaded last week").
+    static func fileNameWords(in transcript: String) -> [String] {
+        let filler: Set<String> = [
+            "can", "could", "you", "please", "find", "open", "show", "search", "look", "for", "get", "me", "the", "my", "a", "an",
+            "i", "that", "which", "this", "it", "downloaded", "download", "saved", "made", "got", "from", "in", "on", "of", "and",
+            "last", "week", "yesterday", "today", "month", "recent", "latest", "new", "newest", "file", "files", "folder",
+            "pdf", "document", "doc", "image", "photo", "picture", "presentation", "slides", "spreadsheet", "video", "audio",
+            "downloads", "desktop", "documents", "where", "is", "was", "did", "put", "faylni", "fayl", "top", "och", "kecha", "bugun"
+        ]
+        return StringNormalizer.normalize(transcript).split(separator: " ").map(String.init)
+            .filter { $0.count >= 3 && !filler.contains($0) }
+    }
+
+    /// Steps that only read something to answer a question.
+    static func isLookup(_ step: ActionPlanStep) -> Bool {
+        switch step.kind {
+        case .calendar: step.value.lowercased().hasPrefix("list")
+        case .timer: step.value.lowercased() == "status"
+        case .findFile, .explain, .research: true
+        default: false
+        }
+    }
+
     static func claimsAction(_ reply: String) -> Bool {
         let lowered = " " + reply.lowercased().replacingOccurrences(of: "’", with: "'") + " "
         let phrases = [
             " opening", " clicking", " turning on", " turning off", " switching", " typing", " playing", " searching",
             " selecting", " launching", "i'll open", "i will open", "i'll click", "i'll turn", "i'll type", "i'll play",
             "i'll switch", "i'll select", "here it is", "let me open", "let me click",
-            "ochyapman", "ochaman", "ochib beraman", "ochib ber", "bosyapman", "bosaman", "yozyapman", "yozaman",
+            " adding", " setting a", " setting an", " setting the", " creating", " scheduling", "i'll add", "i'll set", "i'll remind",
+            "i'll schedule", "i'll find", " finding", "qo'shaman", "eslataman", "qo'yib qo'ydim", "добавляю", "ставлю", "напомню",
+            "ochyapman", "ochayapman", "ochaman", "ochib beraman", "ochib ber", "bosyapman", "bosayapman", "bosaman", "yozyapman",
+            "yozayapman", "yozaman", "qo'yayapman", "ishga tushiraman", "o'chiraman", "o'chiryapman",
             "yoqyapman", "yoqaman", "qo'yyapman", "qo'yaman", "tanlayapman", "tanlayman", "qidiryapman", "ishga tushiryapman",
             "открываю", "нажимаю", "включаю", "ввожу", "печатаю", "запускаю", "выбираю", "ищу ", "отправляю"
         ]
@@ -742,7 +988,8 @@ enum CompanionAnswerCheck {
 enum ActionPlanStepValidator {
     static let companionKinds: [ActionPlanStep.Kind] = [
         .clickElement, .click, .openApp, .typeText, .shortcut, .search, .scroll,
-        .playMedia, .mediaControl, .browserTabs, .windowControl, .composeEmail
+        .playMedia, .mediaControl, .volume, .browserTabs, .windowControl, .composeEmail,
+        .timer, .reminder, .calendar, .findFile, .explain, .research, .sendMessage
     ]
 
     static func validated(_ step: ActionPlanStep) -> ActionPlanStep? {
@@ -763,6 +1010,18 @@ enum ActionPlanStepValidator {
             return ["up", "down"].contains(direction) ? ActionPlanStep(kind: .scroll, value: direction) : nil
         case .mediaControl:
             return MediaCommand(rawValue: value.lowercased()).map { _ in ActionPlanStep(kind: .mediaControl, value: value.lowercased()) }
+        case .timer, .reminder, .calendar, .findFile:
+            return AssistantAction.from(ActionPlanStep(kind: step.kind, value: value)) != nil ? ActionPlanStep(kind: step.kind, value: value) : nil
+        case .explain:
+            return ActionPlanStep(kind: .explain, value: String(value.prefix(300)))
+        case .research:
+            return value.isEmpty ? nil : ActionPlanStep(kind: .research, value: String(value.prefix(300)))
+        case .sendMessage:
+            return MessageDraft.parse(value).map { ActionPlanStep(kind: .sendMessage, value: $0.stepValue) }
+        case .volume:
+            let lowered = value.lowercased().replacingOccurrences(of: "%", with: "")
+            let valid = ["up", "down", "mute", "unmute"].contains(lowered) || Int(lowered).map { (0...100).contains($0) } == true
+            return valid ? ActionPlanStep(kind: .volume, value: lowered) : nil
         case .browserTabs:
             return BrowserTabCommand(rawValue: value).map { _ in ActionPlanStep(kind: .browserTabs, value: value) }
         case .windowControl:
@@ -803,10 +1062,10 @@ struct OllamaCompanionBackend: Sendable {
     func respond(to request: CompanionTurnRequest, model: String, includeImage: Bool, isCloud: Bool) async throws -> CompanionResponse {
         guard let baseURL else { throw LocalModelProvider.ProviderError.invalidEndpoint(endpoint) }
 
-        var messages: [[String: Any]] = [["role": "system", "content": CompanionPrompt.system]]
-        for turn in request.history.suffix(6) {
-            messages.append(["role": "user", "content": turn.user])
-            messages.append(["role": "assistant", "content": turn.assistant])
+        var messages: [[String: Any]] = [["role": "system", "content": CompanionPrompt.system(installedApps: request.installedApps)]]
+        for turn in request.history.suffix(10) {
+            messages.append(["role": "user", "content": turn.userMessage])
+            messages.append(["role": "assistant", "content": turn.assistantMessage])
         }
         var user: [String: Any] = ["role": "user", "content": CompanionPrompt.userMessage(for: request)]
         if includeImage, let image = request.imageJPEG {
@@ -816,7 +1075,8 @@ struct OllamaCompanionBackend: Sendable {
 
         var lastProblem = ""
         for attempt in 0..<2 {
-            let content = try await chat(baseURL: baseURL, model: model, messages: messages, isCloud: isCloud, vision: includeImage)
+            let content = try await chat(baseURL: baseURL, model: model, messages: messages, isCloud: isCloud, vision: includeImage,
+                                         onEarlyReply: attempt == 0 ? request.onEarlyReply : nil)
             let response: CompanionResponse
             do {
                 response = try CompanionResponseParser.parse(content, backend: model)
@@ -837,18 +1097,28 @@ struct OllamaCompanionBackend: Sendable {
         throw CompanionBrainError.invalidResponse(lastProblem)
     }
 
-    private func chat(baseURL: URL, model: String, messages: [[String: Any]], isCloud: Bool, vision: Bool) async throws -> String {
+    private func chat(
+        baseURL: URL,
+        model: String,
+        messages: [[String: Any]],
+        isCloud: Bool,
+        vision: Bool,
+        onEarlyReply: (@Sendable (String) -> Void)? = nil
+    ) async throws -> String {
         var options: [String: Any] = ["temperature": 0.2]
         if !isCloud { options["num_ctx"] = Self.localContextLength }
         var payload: [String: Any] = [
             "model": model,
-            "stream": false,
+            // Streamed, so the spoken reply is known before the rest of the
+            // answer (steps, drawings) has been written.
+            "stream": true,
             "messages": messages,
             "format": CompanionPrompt.responseSchema,
             "options": options,
-            // The main model stays warm; a vision model only used now and
-            // then is released quickly so two big models do not crowd RAM.
-            "keep_alive": vision ? "2m" : "30m"
+            // The main model stays loaded for hours: a cold start takes
+            // 15+ seconds, which makes the companion feel broken. A vision
+            // model only used now and then is released quickly.
+            "keep_alive": vision ? "2m" : "4h"
         ]
         let lowered = model.lowercased()
         if lowered.hasPrefix("gpt-oss") {
@@ -865,23 +1135,114 @@ struct OllamaCompanionBackend: Sendable {
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await URLSession.shared.dataRetryingDroppedConnection(for: urlRequest)
-        guard let http = response as? HTTPURLResponse else {
-            throw LocalModelProvider.ProviderError.invalidResponse
+        struct Chunk: Decodable {
+            struct Message: Decodable { let content: String? }
+            let message: Message?
+            let done: Bool?
+            let error: String?
+            // Nanoseconds, on the last chunk.
+            let load_duration: Int64?
+            let prompt_eval_count: Int?
+            let eval_count: Int?
+            let eval_duration: Int64?
         }
-        struct ErrorBody: Decodable { let error: String }
-        guard (200..<300).contains(http.statusCode) else {
-            let message = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error ?? "HTTP \(http.statusCode)"
-            throw OllamaRequestError(status: http.statusCode, message: message)
+
+        let started = Date()
+        var attempt = 0
+        while true {
+            attempt += 1
+            var content = ""
+            var announced = onEarlyReply == nil
+            var firstContentAt: Date?
+            do {
+                let (bytes, response) = try await URLSession.shared.bytes(for: urlRequest)
+                guard let http = response as? HTTPURLResponse else { throw LocalModelProvider.ProviderError.invalidResponse }
+                guard (200..<300).contains(http.statusCode) else {
+                    var body = ""
+                    for try await line in bytes.lines { body += line }
+                    struct ErrorBody: Decodable { let error: String }
+                    let message = (try? JSONDecoder().decode(ErrorBody.self, from: Data(body.utf8)))?.error ?? "HTTP \(http.statusCode)"
+                    throw OllamaRequestError(status: http.statusCode, message: message)
+                }
+                for try await line in bytes.lines {
+                    guard let chunk = try? JSONDecoder().decode(Chunk.self, from: Data(line.utf8)) else { continue }
+                    if let error = chunk.error { throw OllamaRequestError(status: 500, message: error) }
+                    if let piece = chunk.message?.content, !piece.isEmpty {
+                        if firstContentAt == nil { firstContentAt = Date() }
+                        content += piece
+                        if !announced, let reply = Self.completedReply(in: content) {
+                            announced = true
+                            onEarlyReply?(reply)
+                        }
+                    }
+                    if chunk.done == true {
+                        func seconds(_ value: Int64?) -> String { String(format: "%.1fs", Double(value ?? 0) / 1e9) }
+                        let firstToken = firstContentAt.map { String(format: "%.1fs", $0.timeIntervalSince(started)) } ?? "-"
+                        SpeechLogStore.shared.append("Ollama \(model): load \(seconds(chunk.load_duration)), prompt \(chunk.prompt_eval_count ?? 0) tok, first words at \(firstToken), answer \(chunk.eval_count ?? 0) tok in \(seconds(chunk.eval_duration)), total \(String(format: "%.1fs", Date().timeIntervalSince(started)))")
+                        break
+                    }
+                }
+                return content
+            } catch let error as URLError where error.code == .networkConnectionLost && content.isEmpty && attempt == 1 {
+                // A kept-alive connection the server had already closed.
+                continue
+            }
         }
-        struct Envelope: Decodable {
-            struct Message: Decodable { let content: String }
-            let message: Message
+    }
+
+    /// A plain-text answer (no JSON), for explanations and research.
+    func complete(model: String, system: String, user: String) async throws -> String {
+        guard let baseURL else { throw LocalModelProvider.ProviderError.invalidEndpoint(endpoint) }
+        var payload: [String: Any] = [
+            "model": model,
+            "stream": false,
+            "messages": [["role": "system", "content": system], ["role": "user", "content": user]],
+            "options": ["temperature": 0.3, "num_ctx": Self.localContextLength],
+            "keep_alive": "4h"
+        ]
+        let lowered = model.lowercased()
+        if lowered.hasPrefix("gpt-oss") {
+            payload["think"] = "low"
+        } else if lowered.hasPrefix("qwen3") || lowered.hasPrefix("deepseek") {
+            payload["think"] = false
         }
-        guard let envelope = try? JSONDecoder().decode(Envelope.self, from: data) else {
-            throw LocalModelProvider.ProviderError.invalidResponse
+        var request = URLRequest(url: baseURL.appending(path: "api/chat"), timeoutInterval: 120)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+        let (data, response) = try await URLSession.shared.dataRetryingDroppedConnection(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            struct ErrorBody: Decodable { let error: String }
+            let message = (try? JSONDecoder().decode(ErrorBody.self, from: data))?.error ?? "HTTP error"
+            throw OllamaRequestError(status: (response as? HTTPURLResponse)?.statusCode ?? 0, message: message)
         }
-        return envelope.message.content
+        struct Envelope: Decodable { struct Message: Decodable { let content: String }; let message: Message }
+        return (try JSONDecoder().decode(Envelope.self, from: data)).message.content.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The value of "reply" once its closing quote has been written.
+    static func completedReply(in partialJSON: String) -> String? {
+        guard let key = partialJSON.range(of: "\"reply\"") else { return nil }
+        let rest = partialJSON[key.upperBound...]
+        guard let colon = rest.firstIndex(of: ":") else { return nil }
+        var index = rest.index(after: colon)
+        while index < rest.endIndex, rest[index].isWhitespace { index = rest.index(after: index) }
+        guard index < rest.endIndex, rest[index] == "\"" else { return nil }
+        var escaped = false
+        var cursor = rest.index(after: index)
+        while cursor < rest.endIndex {
+            let character = rest[cursor]
+            if escaped {
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else if character == "\"" {
+                let literal = String(rest[index...cursor])
+                return (try? JSONDecoder().decode(String.self, from: Data(literal.utf8)))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            cursor = rest.index(after: cursor)
+        }
+        return nil
     }
 
     /// Model names Ollama has pulled, or nil when the list is unavailable.
@@ -989,9 +1350,9 @@ struct ClaudeCompanionBackend: Sendable {
 
     func respond(to request: CompanionTurnRequest) async throws -> CompanionResponse {
         var messages: [[String: Any]] = []
-        for turn in request.history.suffix(6) {
-            messages.append(["role": "user", "content": turn.user])
-            messages.append(["role": "assistant", "content": turn.assistant])
+        for turn in request.history.suffix(10) {
+            messages.append(["role": "user", "content": turn.userMessage])
+            messages.append(["role": "assistant", "content": turn.assistantMessage])
         }
         var content: [[String: Any]] = []
         if let image = request.imageJPEG {
@@ -1004,7 +1365,7 @@ struct ClaudeCompanionBackend: Sendable {
         messages.append(["role": "user", "content": content])
 
         for attempt in 0..<2 {
-            let text = try await send(messages)
+            let text = try await send(messages, system: CompanionPrompt.system(installedApps: request.installedApps))
             let response = try CompanionResponseParser.parse(text, backend: "Claude · \(model)")
             guard attempt == 0, let problem = CompanionAnswerCheck.problem(in: response, for: request) else {
                 return CompanionAnswerCheck.enforceSafety(response, for: request)
@@ -1015,11 +1376,11 @@ struct ClaudeCompanionBackend: Sendable {
         throw CompanionBrainError.invalidResponse("no usable answer")
     }
 
-    private func send(_ messages: [[String: Any]]) async throws -> String {
+    private func send(_ messages: [[String: Any]], system: String) async throws -> String {
         let payload: [String: Any] = [
             "model": model,
             "max_tokens": 1_024,
-            "system": CompanionPrompt.system,
+            "system": system,
             "messages": messages
         ]
 

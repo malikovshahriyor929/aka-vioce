@@ -18,6 +18,8 @@ final class CursorAssistantPresentation: ObservableObject {
     @Published var screenFrame: CGRect
     @Published var audioLevel: CGFloat = 0
     @Published var pointTarget: CursorPointTarget?
+    /// Rings and arrows drawn on screen while the companion talks.
+    @Published var drawings: [ScreenDrawing] = []
 
     init(cursorPoint: CGPoint, model: HUDViewModel, screenFrame: CGRect) {
         self.cursorPoint = cursorPoint
@@ -135,6 +137,8 @@ struct CursorAssistantView: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.black.opacity(0.001)
+
+            ScreenDrawingLayer(drawings: presentation.drawings, screenFrame: screenFrame)
 
             if showBubble && (!bubbleText.isEmpty || pointLabel != nil) {
                 CursorBuddyBubble(title: pointLabel, message: bubbleText, accent: buddyColor)

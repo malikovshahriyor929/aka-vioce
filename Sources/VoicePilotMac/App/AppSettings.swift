@@ -16,6 +16,16 @@ enum SpeechEngineMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+/// Which language the companion listens and answers in.
+enum CompanionLanguage: String, CaseIterable, Identifiable {
+    /// Apple Speech hears English; replies are English with a natural voice.
+    case english = "English"
+    /// The local Uzbek recognizer plus English names; replies follow the user.
+    case uzbekAndEnglish = "Uzbek + English (beta)"
+
+    var id: String { rawValue }
+}
+
 enum PreferredBrowser: String, CaseIterable, Identifiable {
     case safari = "Safari"
     case chrome = "Google Chrome"
@@ -106,6 +116,20 @@ final class AppSettings: ObservableObject {
     @Published var russianVoiceID: String {
         didSet { defaults.set(russianVoiceID, forKey: Keys.russianVoiceID) }
     }
+    /// Teach speech recognition the names in Contacts.
+    @Published var learnContactNames: Bool {
+        didSet { defaults.set(learnContactNames, forKey: Keys.learnContactNames) }
+    }
+    /// Act only on requests in the enrolled user's voice.
+    @Published var voicePrintEnabled: Bool {
+        didSet { defaults.set(voicePrintEnabled, forKey: Keys.voicePrintEnabled) }
+    }
+    @Published var voicePrintStrictness: VoicePrintStrictness {
+        didSet { defaults.set(voicePrintStrictness.rawValue, forKey: Keys.voicePrintStrictness) }
+    }
+    @Published var companionLanguage: CompanionLanguage {
+        didSet { defaults.set(companionLanguage.rawValue, forKey: Keys.companionLanguage) }
+    }
     @Published var voiceRate: Double {
         didSet { defaults.set(voiceRate, forKey: Keys.voiceRate) }
     }
@@ -143,6 +167,10 @@ final class AppSettings: ObservableObject {
         englishVoiceID = defaults.string(forKey: Keys.englishVoiceID) ?? ""
         russianVoiceID = defaults.string(forKey: Keys.russianVoiceID) ?? ""
         voiceRate = defaults.object(forKey: Keys.voiceRate) as? Double ?? 1.0
+        companionLanguage = CompanionLanguage(rawValue: defaults.string(forKey: Keys.companionLanguage) ?? "") ?? .english
+        voicePrintEnabled = defaults.object(forKey: Keys.voicePrintEnabled) as? Bool ?? true
+        learnContactNames = defaults.bool(forKey: Keys.learnContactNames)
+        voicePrintStrictness = VoicePrintStrictness(rawValue: defaults.string(forKey: Keys.voicePrintStrictness) ?? "") ?? .normal
     }
 
     /// Read only when a Claude request is made, so launching never triggers
@@ -215,5 +243,9 @@ final class AppSettings: ObservableObject {
         static let englishVoiceID = "voice.english"
         static let russianVoiceID = "voice.russian"
         static let voiceRate = "voice.rate"
+        static let companionLanguage = "companion.language"
+        static let voicePrintEnabled = "voicePrint.enabled"
+        static let learnContactNames = "names.learnContacts"
+        static let voicePrintStrictness = "voicePrint.strictness"
     }
 }

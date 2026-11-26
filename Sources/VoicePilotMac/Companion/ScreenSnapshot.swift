@@ -45,6 +45,10 @@ struct ScreenSnapshot {
     var accessibilityElements: [Int: AXUIElement] = [:]
     /// The screenshot carries numbered tags matching the element list.
     var imageHasMarks = false
+    /// All text read off the screen, in reading order, for "explain this".
+    var screenText = ""
+    /// The file the front window shows (a PDF in Preview), if any.
+    var documentURL: URL?
 
     static func empty(cursor: CGPoint = .zero) -> ScreenSnapshot {
         ScreenSnapshot(
@@ -132,6 +136,48 @@ struct ScreenSnapshot {
 }
 
 extension ScreenSnapshot {
+    /// What to circle on screen (Quartz frames): the model's `draw` list;
+    /// else every control the reply names, in the order named ("press Bold,
+    /// then pick Text color" → 1 Bold, 2 Text color); else the pointed one.
+    func drawingTargets(for response: CompanionResponse) -> [(frame: CGRect, label: String)] {
+        var used = Set<Int>()
+        let listed = response.drawings.compactMap { drawing -> (frame: CGRect, label: String)? in
+            guard let element = element(id: drawing.element), used.insert(element.id).inserted else { return nil }
+            return (element.frame, drawing.label)
+        }
+        if !listed.isEmpty { return listed }
+
+        // Names written as on screen (case matters: "Back" the button, not
+        // "go back"), longest first so "Text color" wins over "Text".
+        var mentions: [(position: String.Index, element: ScreenElement)] = []
+        var claimed: [Range<String.Index>] = []
+        for element in elements.sorted(by: { $0.label.count > $1.label.count }) {
+            let label = element.label.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard label.count >= 3, label.count <= 40, !used.contains(element.id) else { continue }
+            guard let range = response.reply.range(of: label),
+                  !claimed.contains(where: { $0.overlaps(range) }),
+                  Self.isWholeWord(range, in: response.reply) else { continue }
+            claimed.append(range)
+            used.insert(element.id)
+            mentions.append((range.lowerBound, element))
+        }
+        let ordered = mentions.sorted { $0.position < $1.position }.prefix(4)
+        if ordered.count >= 2 {
+            return ordered.enumerated().map { ($0.element.element.frame, String($0.offset + 1)) }
+        }
+        if let target = pointTarget(for: response) {
+            let frame = target.element?.frame ?? CGRect(x: target.point.x - 22, y: target.point.y - 22, width: 44, height: 44)
+            return [(frame, "")]
+        }
+        return ordered.map { ($0.element.frame, "") }
+    }
+
+    private static func isWholeWord(_ range: Range<String.Index>, in text: String) -> Bool {
+        let before = range.lowerBound > text.startIndex ? text[text.index(before: range.lowerBound)] : " "
+        let after = range.upperBound < text.endIndex ? text[range.upperBound] : " "
+        return !before.isLetter && !before.isNumber && !after.isLetter && !after.isNumber
+    }
+
     struct PointTarget {
         /// Global Quartz point.
         var point: CGPoint

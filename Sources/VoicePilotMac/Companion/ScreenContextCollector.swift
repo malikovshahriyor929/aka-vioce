@@ -15,7 +15,9 @@ import Vision
 @MainActor
 struct ScreenContextCollector {
     var maxImageWidth: CGFloat = 1280
-    var maxElements = 150
+    /// Most relevant first (near the cursor, in the focused window). More
+    /// than this mostly slows the model down.
+    var maxElements = 100
     var accessibilityBudget: TimeInterval = 0.45
     var ocrTimeout: TimeInterval = 2.5
     /// Draw element numbers on the screenshot so a vision model's answer
@@ -52,6 +54,9 @@ struct ScreenContextCollector {
                 snapshot.windowTitle = result.windowTitle
             }
             snapshot.cursorElementDescription = collector.describeElement(at: cursor)
+            if let target {
+                snapshot.documentURL = AXScreenElementCollector.documentURL(processIdentifier: target.processIdentifier)
+            }
         } else {
             snapshot.notes.append("Accessibility is off, so on-screen controls could not be listed.")
         }
@@ -64,6 +69,7 @@ struct ScreenContextCollector {
                 captured = image
                 if let lines = await ScreenTextRecognizer.recognize(image, timeout: ocrTimeout) {
                     textLines = lines
+                    snapshot.screenText = Self.readingOrder(lines)
                 } else {
                     SpeechLogStore.shared.append("Companion OCR skipped or timed out; using accessibility data only")
                 }
@@ -83,6 +89,12 @@ struct ScreenContextCollector {
         )
         snapshot.elements = merged.elements
         snapshot.accessibilityElements = merged.axReferences
+        if let captured {
+            snapshot.elements = Self.addColoredControls(
+                ColorControlDetector.detect(in: captured, displayBounds: bounds),
+                to: snapshot.elements
+            )
+        }
 
         if includeImage, let captured {
             let marks = marksElements ? Self.marks(for: merged.elements, displayBounds: bounds, imageSize: CGSize(width: captured.width, height: captured.height), cursor: cursor) : []
@@ -163,6 +175,52 @@ struct ScreenContextCollector {
             SpeechLogStore.shared.append("Companion screen capture failed: \(error.localizedDescription)")
             return nil
         }
+    }
+
+    // MARK: - Reading order
+
+    /// OCR lines top to bottom, left to right within a row.
+    nonisolated static func readingOrder(_ lines: [ScreenTextRecognizer.Line], limit: Int = 9_000) -> String {
+        let sorted = lines.sorted { a, b in
+            let rowA = 1 - a.box.maxY
+            let rowB = 1 - b.box.maxY
+            if abs(rowA - rowB) > 0.008 { return rowA < rowB }
+            return a.box.minX < b.box.minX
+        }
+        var text = ""
+        var lastRow: CGFloat?
+        for line in sorted {
+            let row = 1 - line.box.maxY
+            if let lastRow { text += abs(row - lastRow) > 0.008 ? "\n" : "   " }
+            text += line.text
+            lastRow = row
+            if text.count > limit { break }
+        }
+        return String(text.prefix(limit))
+    }
+
+    // MARK: - Colored controls
+
+    /// Names the color of controls the list already has ("Play (green round
+    /// button)") and adds the ones it is missing, so "click the green
+    /// button" works without a vision model.
+    nonisolated static func addColoredControls(_ controls: [ColorControlDetector.Control], to elements: [ScreenElement]) -> [ScreenElement] {
+        var result = elements
+        var nextID = (elements.map(\.id).max() ?? 0) + 1
+        for control in controls {
+            let center = CGPoint(x: control.frame.midX, y: control.frame.midY)
+            if let index = result.firstIndex(where: {
+                $0.frame.contains(center) && $0.frame.width < control.frame.width * 4 && $0.frame.height < control.frame.height * 4
+            }) {
+                let element = result[index]
+                guard !element.label.contains("(\(control.color)") else { continue }
+                result[index] = ScreenElement(id: element.id, role: element.role, label: "\(element.label) (\(control.label))", frame: element.frame, source: element.source)
+            } else {
+                result.append(ScreenElement(id: nextID, role: "button", label: control.label, frame: control.frame, source: .text))
+                nextID += 1
+            }
+        }
+        return result
     }
 
     // MARK: - Merge
@@ -248,7 +306,7 @@ struct ScreenContextCollector {
     }
 }
 
-private struct UncheckedImage: @unchecked Sendable {
+struct UncheckedImage: @unchecked Sendable {
     let image: CGImage
 }
 
@@ -351,15 +409,53 @@ enum ScreenTextRecognizer {
 
     nonisolated static func recognize(_ image: CGImage) -> [Line] {
         // Under memory pressure Vision can fail outright; a second, lighter
-        // pass usually still reads the screen.
-        for level in [VNRequestTextRecognitionLevel.accurate, .fast] {
+        // pass usually still reads the screen. After repeated failures the
+        // accurate pass is skipped for a while instead of failing every turn.
+        let levels: [VNRequestTextRecognitionLevel] = AccuratePassBreaker.shared.allowsAccurate ? [.accurate, .fast] : [.fast]
+        for level in levels {
             do {
-                return try recognize(image, level: level)
+                let lines = try recognize(image, level: level)
+                if level == .accurate { AccuratePassBreaker.shared.recordSuccess() }
+                return lines
             } catch {
+                if level == .accurate { AccuratePassBreaker.shared.recordFailure() }
                 SpeechLogStore.shared.append("Companion OCR (\(level == .accurate ? "accurate" : "fast")) failed: \(error.localizedDescription)")
             }
         }
         return []
+    }
+
+    /// Skips the accurate OCR pass for 10 minutes after it fails twice in a row.
+    final class AccuratePassBreaker: @unchecked Sendable {
+        static let shared = AccuratePassBreaker()
+        private let lock = NSLock()
+        private var failures = 0
+        private var pausedUntil: Date?
+
+        var allowsAccurate: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if let pausedUntil, Date() < pausedUntil { return false }
+            return true
+        }
+
+        func recordSuccess() {
+            lock.lock()
+            failures = 0
+            pausedUntil = nil
+            lock.unlock()
+        }
+
+        func recordFailure() {
+            lock.lock()
+            failures += 1
+            if failures >= 2 {
+                failures = 0
+                pausedUntil = Date().addingTimeInterval(600)
+                SpeechLogStore.shared.append("Companion OCR: accurate pass keeps failing; using the fast pass for 10 minutes")
+            }
+            lock.unlock()
+        }
     }
 
     private nonisolated static func recognize(_ image: CGImage, level: VNRequestTextRecognitionLevel) throws -> [Line] {
@@ -477,13 +573,32 @@ struct AXScreenElementCollector {
 
     private static var manualAccessibilityEnabled = Set<pid_t>()
 
+    /// The file shown by the app's front window (AXDocument), e.g. a PDF.
+    static func documentURL(processIdentifier pid: pid_t) -> URL? {
+        let app = AXUIElementCreateApplication(pid)
+        var window: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window) == .success, let window else { return nil }
+        var document: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(window as! AXUIElement, kAXDocumentAttribute as CFString, &document) == .success,
+              let path = document as? String, let url = URL(string: path), url.isFileURL else { return nil }
+        return url
+    }
+    /// Chromium-embedded apps that ignore AXManualAccessibility.
+    static let enhancedInterfaceApps: Set<String> = ["com.spotify.client"]
+
     func collect(processIdentifier pid: pid_t) -> (items: [Item], windowTitle: String) {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.3)
         if !Self.manualAccessibilityEnabled.contains(pid) {
             // Chromium and Electron only build their web accessibility tree
-            // when an assistive app asks for it.
+            // when an assistive app asks for it. Electron answers to
+            // AXManualAccessibility; CEF apps such as Spotify only to
+            // AXEnhancedUserInterface (what VoiceOver sets).
             AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+            let bundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+            if Self.enhancedInterfaceApps.contains(bundleID) {
+                AXUIElementSetAttributeValue(app, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+            }
             Self.manualAccessibilityEnabled.insert(pid)
         }
 

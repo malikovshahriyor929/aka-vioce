@@ -67,6 +67,8 @@ enum CommandIntent: Equatable, Sendable {
     case click(String)
     case playMedia(String)
     case mediaControl(MediaCommand)
+    case volume(String)
+    case assistant(AssistantAction)
     case browserTabs(BrowserTabCommand)
     case windowControl(WindowCommand)
     case composeEmail(EmailDraft)
@@ -85,6 +87,8 @@ enum CommandIntent: Equatable, Sendable {
         case .click(let target): "click \(target)"
         case .playMedia(let query): "play \(query) in Spotify"
         case .mediaControl(let command): "\(command.rawValue) music"
+        case .volume(let value): "volume \(value)"
+        case .assistant(let action): action.summary
         case .browserTabs(let command):
             switch command {
             case .closeAll: "close all browser tabs"
