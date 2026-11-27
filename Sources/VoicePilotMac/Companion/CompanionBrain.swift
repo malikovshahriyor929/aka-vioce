@@ -339,6 +339,7 @@ enum CompanionPrompt {
     - browserTabs: closeAll, closeCurrent, closeOthers, reopenClosed, next, or previous.
     - windowControl: close, minimize, toggleFullScreen, or hide.
     - composeEmail: recipient|||subject|||body (a draft, never sent).
+    - sendMessage: "Telegram|recipient|message". Opens the chat with that person or group in Telegram and types the message; VoicePilot then asks the user before sending, so never ask yourself. Use it whenever the user wants to message, text, write to or tell someone something on Telegram, even when Telegram is closed or another chat is open: one step, done true, reply a few words. recipient is the name as the user said it (fix a misheard Uzbek name). message is exactly what should arrive, written as the user would write it, in the language they said it: "tell Ali I'll be late" → "I'll be late"; "Aliga ertaga kelaman deb yoz" → "Ertaga kelaman". If the user did not say who to write to or what to say, use openApp Telegram and ask. For other messaging apps open the app and drive it with clickElement and typeText.
     Use at most four steps.
 
     draw — up to 4 things to circle on the screen while you talk, in order: [{"element": number, "label": "1"}]. The element you point at is circled anyway, so leave draw [] for a single thing. Use it when the answer involves several places: numbered steps ("1", "2", "3"), "this one, not that one", or a comparison. label is a step number or one to three words.
@@ -374,8 +375,10 @@ enum CompanionPrompt {
     {"reply":"Turning it down.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"volume","value":"down"}],"draw":[],"requiresConfirmation":false,"done":true}
     User: "How do I make the title bold and red?" (Bold is [7], Text color is [12])
     {"reply":"Select the title, press Bold, then pick red under Text color.","pointElement":7,"pointX":-1,"pointY":-1,"pointLabel":"Bold","steps":[],"draw":[{"element":7,"label":"1"},{"element":12,"label":"2"}],"requiresConfirmation":false,"done":false}
-    User: "Open Telegram and tell Ali I'll be late" (Telegram is not open)
-    {"reply":"Opening Telegram first.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"openApp","value":"Telegram"}],"draw":[],"requiresConfirmation":false,"done":false}
+    User: "Open Telegram and tell Ali I'll be 10 minutes late" (Telegram is not open)
+    {"reply":"Writing to Ali.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"sendMessage","value":"Telegram|Ali|I'll be 10 minutes late"}],"draw":[],"requiresConfirmation":false,"done":true}
+    User (Uzbek): "Telegramda Dilnozaga yoz, soat beshda uchrashamiz"
+    {"reply":"Dilnozaga yozaman.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"sendMessage","value":"Telegram|Dilnoza|Soat beshda uchrashamiz"}],"draw":[],"requiresConfirmation":false,"done":true}
     User: "Can you open the camera so I can see myself?" (no camera app on screen)
     {"reply":"Opening Photo Booth so you can see yourself.","pointElement":-1,"pointX":-1,"pointY":-1,"pointLabel":"","steps":[{"kind":"openApp","value":"Photo Booth"}],"draw":[],"requiresConfirmation":false,"done":true}
     List has [31] button "Move to Trash". User: "delete this file"

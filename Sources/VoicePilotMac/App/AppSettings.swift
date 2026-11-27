@@ -110,6 +110,10 @@ final class AppSettings: ObservableObject {
     }
     @Published private(set) var hasClaudeAPIKey: Bool
     /// Chosen macOS voices; empty means the best installed voice.
+    /// The cursor buddy's colour (BuddyColor raw value).
+    @Published var buddyColor: String {
+        didSet { defaults.set(buddyColor, forKey: Keys.buddyColor) }
+    }
     @Published var englishVoiceID: String {
         didSet { defaults.set(englishVoiceID, forKey: Keys.englishVoiceID) }
     }
@@ -165,6 +169,7 @@ final class AppSettings: ObservableObject {
         hasClaudeAPIKey = KeychainStore.exists(account: Keys.claudeAPIKeyAccount)
             || !(ProcessInfo.processInfo.environment["ANTHROPIC_API_KEY"] ?? "").isEmpty
         englishVoiceID = defaults.string(forKey: Keys.englishVoiceID) ?? ""
+        buddyColor = defaults.string(forKey: Keys.buddyColor) ?? BuddyColor.blue.rawValue
         russianVoiceID = defaults.string(forKey: Keys.russianVoiceID) ?? ""
         voiceRate = defaults.object(forKey: Keys.voiceRate) as? Double ?? 1.0
         companionLanguage = CompanionLanguage(rawValue: defaults.string(forKey: Keys.companionLanguage) ?? "") ?? .english
@@ -241,6 +246,7 @@ final class AppSettings: ObservableObject {
         static let claudeModel = "companion.claude.model"
         static let claudeAPIKeyAccount = "anthropic-api-key"
         static let englishVoiceID = "voice.english"
+        static let buddyColor = "companion.buddyColor"
         static let russianVoiceID = "voice.russian"
         static let voiceRate = "voice.rate"
         static let companionLanguage = "companion.language"

@@ -1,6 +1,7 @@
 import AppKit
 import ApplicationServices
 import Foundation
+import ImageIO
 import ScreenCaptureKit
 
 /// A message VoicePilot types for the user. Sending always waits for the
@@ -92,13 +93,13 @@ final class MessageSender {
         }
 
         var match: (line: ScreenLine, score: Double)?
+        var rows: [ScreenLine] = []
         for query in Self.searchQueries(for: draft.recipient) {
             replaceText(with: query)
             try? await Task.sleep(for: .milliseconds(900))
-            let lines = await readWindow(window.frame)
-            let results = lines.filter { !$0.frame.insetBy(dx: -4, dy: -4).intersects(search.frame) && $0.frame.minY > search.frame.minY }
-            match = Self.bestChat(for: draft.recipient, in: results)
-            log("Message: searched \"\(query)\", \(results.count) lines, best: \(match.map { "\($0.line.text) \(String(format: "%.2f", $0.score))" } ?? "none")")
+            rows = Self.resultRows(in: await readWindow(window.frame), below: search.frame)
+            match = Self.bestChat(for: draft.recipient, in: rows)
+            log("Message: searched \"\(query)\", \(rows.count) results (\(rows.prefix(4).map(\.text).joined(separator: " · "))), best: \(match.map { "\($0.line.text) \(String(format: "%.2f", $0.score))" } ?? "none")")
             if match != nil { break }
         }
         guard let match else {
@@ -106,10 +107,24 @@ final class MessageSender {
             return .failure(.notFound(draft.recipient))
         }
 
-        click(at: CGPoint(x: match.line.frame.midX, y: match.line.frame.midY))
-        try? await Task.sleep(for: .milliseconds(800))
-        guard var input = focusedTextBox(in: window.pid), input.frame.midY > window.frame.midY else {
-            log("Message: the chat with \(match.line.text) did not open a message box")
+        if match.line == rows.first {
+            // The top result is already highlighted: Enter opens it.
+            log("Message: opening the top result \"\(match.line.text)\" with Enter")
+            keyboard.keyPress(keyCode: 36)
+        } else {
+            let target = CGPoint(x: match.line.frame.midX, y: match.line.frame.midY)
+            log("Message: clicking result \"\(match.line.text)\" at \(Int(target.x)),\(Int(target.y))")
+            click(at: target)
+        }
+        var opened: TextBox?
+        for _ in 0..<8 {
+            try? await Task.sleep(for: .milliseconds(150))
+            if let box = focusedTextBox(in: window.pid), box.frame.midY > window.frame.midY { opened = box; break }
+        }
+        guard var input = opened else {
+            let focused = focusedTextBox(in: window.pid).map { "\(Int($0.frame.minX)),\(Int($0.frame.minY)) \"\($0.value.prefix(40))\"" } ?? "none"
+            log("Message: the chat with \(match.line.text) did not open a message box (focused text box: \(focused))")
+            if focusedTextBox(in: window.pid)?.frame == search.frame { keyboard.keyPress(keyCode: 53) }
             return .failure(.chatDidNotOpen(match.line.text))
         }
         let chat = Self.chatName(from: match.line.text, recipient: draft.recipient)
@@ -164,6 +179,18 @@ final class MessageSender {
         if cyrillic != recipient { queries.append(cyrillic) }
         var seen = Set<String>()
         return queries.filter { seen.insert($0.lowercased()).inserted }
+    }
+
+    /// Rows of Telegram's Quick Search list: the titles under the search
+    /// box, in its column, top to bottom (not the chat list behind it).
+    nonisolated static func resultRows(in lines: [ScreenLine], below search: CGRect) -> [ScreenLine] {
+        lines
+            .filter { line in
+                line.frame.minY >= search.maxY + 4
+                    && line.frame.minX >= search.minX - 40 && line.frame.minX <= search.minX + 160
+                    && !line.text.lowercased().contains("to navigate")
+            }
+            .sorted { $0.frame.minY < $1.frame.minY }
     }
 
     /// The result row that names the recipient best, if any is close enough.
@@ -304,6 +331,11 @@ final class MessageSender {
             configuration.height = Int(region.height * scale)
             configuration.showsCursor = false
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+            if DebugBridge.isEnabled, let destination = CGImageDestinationCreateWithURL(
+                DebugBridge.folder.appendingPathComponent("message-search.png") as CFURL, "public.png" as CFString, 1, nil) {
+                CGImageDestinationAddImage(destination, image, nil)
+                CGImageDestinationFinalize(destination)
+            }
             let wrapped = UncheckedImage(image: image)
             let lines = await Task.detached(priority: .userInitiated) { ScreenTextRecognizer.recognize(wrapped.image) }.value
             return lines.map { Self.screenLine($0, in: region) }

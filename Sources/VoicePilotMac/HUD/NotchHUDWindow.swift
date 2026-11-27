@@ -13,7 +13,13 @@ final class NotchHUDPresentation: ObservableObject {
     @Published var model: HUDViewModel
     @Published var layout: NotchHUDLayout
     @Published var isPresented = false
+    /// The pointer is over the island: show the controls.
     @Published var isExpanded = false
+    /// Something is happening (or was just said): open without a hover.
+    @Published var isLive = false
+    @Published var audioLevel: CGFloat = 0
+    /// The last thing the user said, kept for the answer bubble.
+    @Published var lastRequest = ""
     var actions: NotchHUDActions
 
     init(model: HUDViewModel, layout: NotchHUDLayout, actions: NotchHUDActions) {
@@ -22,15 +28,17 @@ final class NotchHUDPresentation: ObservableObject {
         self.actions = actions
     }
 
-    var containerWidth: CGFloat {
-        if isExpanded {
-            return min(NotchHUDTuning.expandedWidth, layout.screenFrame.width - 80)
-        }
-        return layout.notchWidth + NotchHUDTuning.leftSideWidth + NotchHUDTuning.rightSideWidth
+    var mode: NotchMode {
+        if isExpanded { return .hover }
+        return isLive ? .live : .compact
     }
 
-    var containerHeight: CGFloat {
-        isExpanded ? NotchHUDTuning.expandedPodHeight : layout.notchHeight
+    var containerWidth: CGFloat {
+        switch mode {
+        case .hover: min(NotchHUDTuning.expandedWidth, layout.screenFrame.width - 80)
+        case .live: min(NotchHUDTuning.liveWidth, layout.screenFrame.width - 80)
+        case .compact: layout.notchWidth + NotchHUDTuning.leftSideWidth + NotchHUDTuning.rightSideWidth
+        }
     }
 
     var interactiveWidth: CGFloat {
@@ -38,7 +46,7 @@ final class NotchHUDPresentation: ObservableObject {
     }
 
     var interactiveHeight: CGFloat {
-        isExpanded ? containerHeight : layout.notchHeight
+        isExpanded ? NotchHUDTuning.expandedPodHeight : layout.notchHeight
     }
 }
 
@@ -49,6 +57,7 @@ final class NotchHUDWindow {
     private var pendingHide: DispatchWorkItem?
     private var hoverTimer: Timer?
     private var hoverExitStartedAt: Date?
+    private var collapseLive: DispatchWorkItem?
 
     func show(model: HUDViewModel, actions: NotchHUDActions) {
         let layout = NotchHUDLayout.make(for: NSScreen.main, model: model)
@@ -99,7 +108,9 @@ final class NotchHUDWindow {
 
         pendingHide?.cancel()
         panel?.setFrame(layout.windowFrame, display: true)
+        let previous = presentation?.model
         presentation?.model = model
+        updateLive(from: previous, to: model)
         presentation?.layout = layout
         presentation?.actions = actions
         panel?.orderFrontRegardless()
@@ -112,7 +123,67 @@ final class NotchHUDWindow {
         }
     }
 
+    func setAudioLevel(_ level: Float) {
+        guard let presentation, presentation.isLive else { return }
+        let target = CGFloat(level)
+        let smoothed = target > presentation.audioLevel
+            ? presentation.audioLevel * 0.35 + target * 0.65
+            : presentation.audioLevel * 0.75 + target * 0.25
+        presentation.audioLevel = smoothed < 0.01 ? 0 : smoothed
+    }
+
+    /// Opens the island while VoicePilot listens, thinks or works, and keeps
+    /// an answer up about as long as it takes to read before folding away.
+    private func updateLive(from previous: HUDViewModel?, to model: HUDViewModel) {
+        guard let presentation else { return }
+        let request = model.transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if model.state == .listening, previous?.state != .listening {
+            presentation.lastRequest = ""
+            presentation.audioLevel = 0
+        }
+        if !request.isEmpty { presentation.lastRequest = request }
+
+        let busy = [.listening, .speaking, .processing].contains(model.state) || model.task?.status == .running
+        if busy {
+            collapseLive?.cancel()
+            collapseLive = nil
+            setLive(true)
+            return
+        }
+
+        let message = model.lastResult.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasMessage = !message.isEmpty && message != "Ready" && model.state != .idle && model.state != .stopped
+        guard hasMessage else {
+            collapseLive?.cancel()
+            collapseLive = nil
+            setLive(false)
+            return
+        }
+        // Only a new answer restarts the clock; other refreshes leave it be.
+        let changed = previous?.lastResult != model.lastResult || previous?.state != model.state || previous?.task != model.task
+        guard changed else { return }
+        setLive(true)
+        collapseLive?.cancel()
+        let seconds = NotchHUDTuning.readingTime(for: message) + (model.task == nil ? 0 : 2)
+        let collapse = DispatchWorkItem { [weak self] in
+            self?.collapseLive = nil
+            self?.setLive(false)
+        }
+        collapseLive = collapse
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: collapse)
+    }
+
+    private func setLive(_ live: Bool) {
+        guard let presentation, presentation.isLive != live else { return }
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.8)) {
+            presentation.isLive = live
+        }
+    }
+
     func hide() {
+        collapseLive?.cancel()
+        collapseLive = nil
+        presentation?.isLive = false
         pendingHide?.cancel()
         withAnimation(.easeInOut(duration: 0.22)) {
             presentation?.isExpanded = false

@@ -11,6 +11,9 @@ import Foundation
 final class DebugBridge {
     static let commandNotification = Notification.Name("com.voicepilot.mac.debug.command")
     static let dumpNotification = Notification.Name("com.voicepilot.mac.debug.dumpAX")
+    /// Clears the focused text box of the given app (⌘A, Delete), to tidy
+    /// up after a typing test.
+    static let clearNotification = Notification.Name("com.voicepilot.mac.debug.clearText")
 
     static var isEnabled: Bool { UserDefaults.standard.bool(forKey: "debugBridge") }
 
@@ -32,6 +35,10 @@ final class DebugBridge {
                 onCommand(text)
             }
         })
+        observers.append(center.addObserver(forName: Self.clearNotification, object: nil, queue: .main) { [weak self] note in
+            guard let bundleID = note.object as? String else { return }
+            MainActor.assumeIsolated { self?.clearText(in: bundleID) }
+        })
         observers.append(center.addObserver(forName: Self.dumpNotification, object: nil, queue: .main) { note in
             let raw = note.object as? String ?? ""
             let enhanced = raw.hasSuffix("+enhanced")
@@ -47,6 +54,17 @@ final class DebugBridge {
                 SpeechLogStore.shared.append("Debug AX dump: \(file.path)")
             }
         })
+    }
+
+    private func clearText(in bundleID: String) {
+        guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).first else { return }
+        app.activate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+            let keyboard = KeyboardController()
+            keyboard.keyCombo(keyCode: 0, flags: .maskCommand)
+            keyboard.keyPress(keyCode: 51)
+            SpeechLogStore.shared.append("Debug: cleared the focused text in \(bundleID)")
+        }
     }
 
     /// The element list a turn saw, for checking what the model was given.

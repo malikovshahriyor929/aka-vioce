@@ -130,7 +130,7 @@ struct CursorAssistantView: View {
         switch model.state {
         case .error: Color(red: 1, green: 0.30, blue: 0.38)
         case .warning, .permissionNeeded: Color(red: 1, green: 0.68, blue: 0.25)
-        default: Color(red: 0.12, green: 0.67, blue: 1)
+        default: model.buddy.color
         }
     }
 

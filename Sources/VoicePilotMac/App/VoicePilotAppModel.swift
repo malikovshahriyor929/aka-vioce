@@ -108,6 +108,8 @@ final class VoicePilotAppModel: ObservableObject {
     var listeningStartedByWakeWord = false
     /// Escape stops a multi-step task ("drive") the companion is doing.
     var driveCancelled = false
+    /// A multi-step job shown as a task card in the notch.
+    var hudTask: HUDTask?
     var driveEscapeMonitor: Any?
     /// A step-by-step guide in progress: the next step is shown after each click.
     var walkthrough: CompanionWalkthrough?
@@ -140,6 +142,7 @@ final class VoicePilotAppModel: ObservableObject {
         )
         pushToTalkRecorder.onLevel = { [weak self] level in
             self?.cursorAssistantWindow.setAudioLevel(level)
+            self?.hudWindow.setAudioLevel(level)
         }
         pushToTalkRecorder.onPartialTranscript = { [weak self] text in
             self?.pushToTalkHeard(text)
@@ -1410,10 +1413,14 @@ final class VoicePilotAppModel: ObservableObject {
         let historyIntent: String
         var successfulContextIntent = intent
         var alreadySpoken = false
-        let shouldUseAI = settings.aiEnabled
+        // "Yes" / "send it" / "no" answers the companion's question ("Should
+        // I send it?"), whatever the parser makes of the words.
+        let answersCompanion = settings.companionEnabled && pendingCompanionPlan.map { Date() < $0.expires } == true
+            && (CompanionPhrases.isAffirmative(commandText) || CompanionPhrases.isNegative(commandText))
+        let shouldUseAI = answersCompanion || (settings.aiEnabled
             && !isImmediateIntent(intent)
             && (settings.preferAIForCommands || isUnknownIntent(intent))
-            && !(settings.companionEnabled && isConfidentDirectCommand(intent, text: text))
+            && !(settings.companionEnabled && isConfidentDirectCommand(intent, text: text)))
         if shouldUseAI, settings.companionEnabled {
             // Stop hands-free recognition so it does not hear the spoken reply.
             stopSpeechForCommandExecution()
@@ -1878,7 +1885,10 @@ final class VoicePilotAppModel: ObservableObject {
             isWakeWordListening: isWakeWordListening,
             transcript: transcript,
             parsedCommand: parsedCommand,
-            lastResult: lastResult
+            lastResult: lastResult,
+            // A new question replaces the old task card.
+            task: hudState == .listening || hudState == .speaking ? nil : hudTask,
+            buddy: BuddyColor(rawValue: settings.buddyColor) ?? .blue
         )
 
         if settings.hudEnabled {

@@ -7,6 +7,8 @@ struct PendingCompanionPlan {
     var steps: [ActionPlanStep]
     var snapshot: ScreenSnapshot
     var expires: Date
+    /// A message is typed and waits for "send it" (MessageSender).
+    var sendsMessage = false
 }
 
 struct CompanionTurnOutcome {
@@ -108,6 +110,7 @@ extension VoicePilotAppModel {
         parsedCommand = ""
         lastResult = ""
         lastError = ""
+        hudTask = nil
         hudState = .listening
         refreshHUD()
         SpeechLogStore.shared.append("Push-to-talk started (Apple Speech: \(speechGranted ? "on" : "off"), local Uzbek audio: \(captureWAV ? "on" : "off"))")
@@ -281,9 +284,35 @@ extension VoicePilotAppModel {
     /// Answers one request with the screen in view. Called from the shared
     /// command pipeline whenever a request needs AI.
     func runCompanionTurn(_ text: String, parsedIntent: CommandIntent) async -> CompanionTurnOutcome {
+        hudTask = nil
         if let pending = pendingCompanionPlan {
             pendingCompanionPlan = nil
-            if Date() < pending.expires {
+            if Date() < pending.expires, pending.sendsMessage {
+                if CompanionPhrases.isAffirmative(text) {
+                    hudState = .processing
+                    lastResult = "Sending..."
+                    refreshHUD()
+                    let sent = await MessageSender.shared.sendTyped()
+                    let said = CompanionPhrases.messageSent(sent, language: messageLanguage(for: text))
+                    appendCompanionConversation(user: text, assistant: said)
+                    let result: CommandResult
+                    if case .success(let typed) = sent {
+                        recordCompanionOutcome(.ok("sent the message to \(typed.chat)"))
+                        result = .ok(said)
+                    } else {
+                        recordCompanionOutcome(.failed(said))
+                        result = .failed(said)
+                    }
+                    return CompanionTurnOutcome(result: result, historyIntent: "Companion: send message", contextIntent: nil, spoken: false)
+                }
+                if CompanionPhrases.isNegative(text) {
+                    MessageSender.shared.discard()
+                    let said = CompanionPhrases.messageKept(language: messageLanguage(for: text))
+                    appendCompanionConversation(user: text, assistant: said)
+                    recordCompanionOutcome(.ok("did not send; the text is still typed"))
+                    return CompanionTurnOutcome(result: .ok(said), historyIntent: "Companion: kept message unsent", contextIntent: nil, spoken: false)
+                }
+            } else if Date() < pending.expires {
                 if CompanionPhrases.isAffirmative(text) {
                     hudState = .processing
                     lastResult = "On it..."
@@ -415,7 +444,8 @@ extension VoicePilotAppModel {
         let pointed = pointBuddy(for: response, snapshot: snapshot, reply: reply)
         // Timers, reminders, the calendar and files answer with real data
         // ("You have 3 events today: …"), so that result is what gets said.
-        let assistantSteps = response.steps.contains { [.timer, .reminder, .calendar, .findFile].contains($0.kind) }
+        let assistantSteps = response.steps.contains { [.timer, .reminder, .calendar, .findFile, .sendMessage].contains($0.kind) }
+        let messageSteps = response.steps.contains { $0.kind == .sendMessage }
         // Explaining and researching take a few seconds: say the short
         // reply now, the real answer when it is ready.
         let knowledgeSteps = response.steps.contains { $0.kind == .explain || $0.kind == .research }
@@ -459,6 +489,10 @@ extension VoicePilotAppModel {
             lastResult = said
             refreshHUD()
             speakReply(said)
+            if messageSteps {
+                pendingCompanionPlan = PendingCompanionPlan(steps: [], snapshot: snapshot, expires: Date().addingTimeInterval(120), sendsMessage: true)
+                recordCompanionOutcome(.ok("typed the message; waiting for the user to say send"))
+            }
             return CompanionTurnOutcome(result: .ok(said), historyIntent: "Companion: \(steps.map(\.kind.rawValue).joined(separator: ", "))", contextIntent: execution.contextIntent, spoken: true)
         }
         if execution.result.success, let held = sendCheck.held, retrySteps.isEmpty {
@@ -493,6 +527,10 @@ extension VoicePilotAppModel {
     }
 
     // MARK: - Explain and research
+
+    func messageLanguage(for text: String) -> SpokenLanguage {
+        settings.companionLanguage == .english ? .english : SpokenLanguage.detect(text)
+    }
 
     private var knowledgeLanguage: (String) -> SpokenLanguage {
         { [settings] text in settings.companionLanguage == .english ? .english : SpokenLanguage.detect(text) }
@@ -549,16 +587,25 @@ extension VoicePilotAppModel {
         defer { stopDriveEscapeMonitor() }
         let brain = CompanionBrain(configuration: settings.companionConfiguration(includeClaudeKey: true))
         SpeechLogStore.shared.append("Drive started: \(goal)")
+        hudTask = HUDTask(title: Self.taskTitle(goal), step: lastResult.isEmpty ? "Getting started…" : lastResult, round: 1, maxRounds: 7, status: .running)
+        defer {
+            if hudTask?.status == .running { hudTask?.status = .stopped }
+            refreshHUD()
+        }
 
         for round in 2...7 {
             if Task.isCancelled { return cancelledOutcome() }
             guard !driveCancelled else {
+                hudTask?.status = .stopped
+                hudTask?.step = "Stopped. Ask again to carry on."
                 SpeechLogStore.shared.append("Drive stopped by the user")
                 speakReply(CompanionPhrases.stopped(for: goal))
                 return CompanionTurnOutcome(result: .ok("Stopped."), historyIntent: "Companion: drive stopped", contextIntent: contextIntent, spoken: true)
             }
             hudState = .processing
             lastResult = "Working on it… (step \(round), Esc to stop)"
+            hudTask?.round = round
+            if round == 2 { hudTask?.step = "Looking at the screen…" }
             refreshHUD()
             // Let the app open or the page load before looking again.
             try? await Task.sleep(for: .milliseconds(round == 2 ? 1_300 : 800))
@@ -585,6 +632,10 @@ extension VoicePilotAppModel {
             }
             SpeechLogStore.shared.append("Drive round \(round) [\(response.backend)]: \(response.reply) steps: \(response.steps.map { "\($0.kind.rawValue)=\($0.value)" }) done: \(response.goalDone)")
             guard !Task.isCancelled, !driveCancelled else { continue }
+            if !response.reply.isEmpty {
+                hudTask?.step = response.reply
+                refreshHUD()
+            }
 
             let sendCheck = CompanionPhrases.holdBackSend(response.steps, app: snapshot.activeApplication, request: goal, safetyMode: settings.safetyModeEnabled)
             let steps = settings.companionAllowsActions ? sendCheck.now : []
@@ -601,9 +652,15 @@ extension VoicePilotAppModel {
             progress += steps.map { Self.describe($0, in: snapshot) + " → " + execution.result.message }
             if let intent = execution.contextIntent { contextIntent = intent }
             guard execution.result.success else {
+                hudTask?.status = .failed
+                hudTask?.step = execution.result.message
                 recordCompanionOutcome(execution.result)
                 lastFailedSteps = (steps, Date())
                 return CompanionTurnOutcome(result: execution.result, historyIntent: "Companion: drive step failed", contextIntent: contextIntent, spoken: false)
+            }
+            if steps.contains(where: { $0.kind == .sendMessage }) {
+                pendingCompanionPlan = PendingCompanionPlan(steps: [], snapshot: snapshot, expires: Date().addingTimeInterval(120), sendsMessage: true)
+                return finishDrive(reply: execution.result.message, goal: goal, progress: progress, contextIntent: contextIntent)
             }
             if let held = sendCheck.held {
                 pendingCompanionPlan = PendingCompanionPlan(steps: held, snapshot: snapshot, expires: Date().addingTimeInterval(90))
@@ -616,10 +673,23 @@ extension VoicePilotAppModel {
         return finishDrive(reply: CompanionPhrases.tooManySteps(for: goal), goal: goal, progress: progress, contextIntent: contextIntent)
     }
 
+    /// A short title for the task card: the request without "can you" and
+    /// the like, first letter capitalised.
+    static func taskTitle(_ goal: String) -> String {
+        var text = goal.trimmingCharacters(in: .whitespacesAndNewlines)
+        for lead in ["can you please ", "could you please ", "can you ", "could you ", "please ", "hey ", "i want you to ", "i need you to "] {
+            if text.lowercased().hasPrefix(lead) { text = String(text.dropFirst(lead.count)) }
+        }
+        text = text.trimmingCharacters(in: CharacterSet(charactersIn: " ?.!"))
+        return text.prefix(1).uppercased() + text.dropFirst()
+    }
+
     private func finishDrive(reply: String, goal: String, progress: [String], contextIntent: CommandIntent?) -> CompanionTurnOutcome {
         let text = reply.isEmpty ? CompanionPhrases.done(for: goal) : reply
         SpeechLogStore.shared.append("Drive finished after \(progress.count) steps: \(text)")
         recordCompanionOutcome(.ok("done: " + progress.joined(separator: "; ")))
+        hudTask?.status = pendingCompanionPlan == nil ? .done : .waiting
+        hudTask?.step = text
         transcript = ""
         lastResult = text
         hudState = .success
@@ -637,6 +707,9 @@ extension VoicePilotAppModel {
         case .typeText: return "typed “\(step.value)”"
         case .openApp: return "opened \(step.value)"
         case .shortcut: return "pressed \(step.value)"
+        case .sendMessage:
+            let draft = MessageDraft.parse(step.value)
+            return "typed a \(draft?.app.displayName ?? "") message to \(draft?.recipient ?? "")"
         default: return "\(step.kind.rawValue) \(step.value)"
         }
     }
@@ -769,6 +842,20 @@ extension VoicePilotAppModel {
                 last = await explainScreen(question: step.value, snapshot: snapshot)
             case .research:
                 last = await research(step.value)
+            case .sendMessage:
+                guard let draft = MessageDraft.parse(step.value) else {
+                    return (.failed("I couldn't tell who the message is for."), contextIntent)
+                }
+                hudState = .processing
+                lastResult = "Opening \(draft.recipient) in \(draft.app.displayName)…"
+                refreshHUD()
+                let language = messageLanguage(for: draft.text)
+                switch await MessageSender.shared.prepare(draft) {
+                case .success(let typed):
+                    last = .ok(CompanionPhrases.typedAskToSend(chat: typed.chat, language: language))
+                case .failure(let failure):
+                    last = .failed(CompanionPhrases.messageProblem(failure, draft: draft, language: language))
+                }
             case .clickElement:
                 guard let id = Int(step.value), let element = snapshot.element(id: id) else {
                     return (.failed("I couldn't find that item on the screen any more."), contextIntent)
@@ -977,6 +1064,58 @@ enum CompanionPhrases {
         return (now, sends.map { steps[$0] })
     }
 
+    static func typedAskToSend(chat: String, language: SpokenLanguage) -> String {
+        switch language {
+        case .uzbek: "\(chat) uchun xabarni yozdim. Yuboraymi?"
+        case .russian: "Я написал сообщение для \(chat). Отправить?"
+        default: "I've typed it to \(chat). Should I send it?"
+        }
+    }
+
+    static func messageSent(_ result: Result<MessageSender.Typed, MessageSender.Failure>, language: SpokenLanguage) -> String {
+        switch result {
+        case .success(let typed):
+            switch language {
+            case .uzbek: return "Yubordim, \(typed.chat)ga."
+            case .russian: return "Отправил, \(typed.chat)."
+            default: return "Sent to \(typed.chat)."
+            }
+        case .failure(let failure):
+            switch (failure, language) {
+            case (.nothingToSend, .uzbek): return "Yuboradigan xabar yo'q, avval yozib olaylik."
+            case (.nothingToSend, .russian): return "Нет сообщения для отправки."
+            case (.nothingToSend, _): return "There's no message waiting to send."
+            case (_, .uzbek): return "Xabar o'zgargan ko'rinadi, shuning uchun yubormadim."
+            case (_, .russian): return "Текст сообщения изменился, поэтому я его не отправил."
+            default: return "The message box changed, so I didn't send anything."
+            }
+        }
+    }
+
+    static func messageKept(language: SpokenLanguage) -> String {
+        switch language {
+        case .uzbek: "Mayli, yubormadim. Matn yozilgan holda turibdi."
+        case .russian: "Хорошо, не отправляю. Текст остался в поле."
+        default: "Okay, I won't send it. The text is still there if you want to change it."
+        }
+    }
+
+    static func messageProblem(_ failure: MessageSender.Failure, draft: MessageDraft, language: SpokenLanguage) -> String {
+        let app = draft.app.displayName
+        switch (failure, language) {
+        case (.notFound(let name), .uzbek): return "\(app)da \(name) degan chatni topa olmadim. Ismini boshqacha aytib ko'ring."
+        case (.notFound(let name), .russian): return "Не нашёл чат \(name) в \(app). Попробуйте назвать иначе."
+        case (.notFound(let name), _): return "I couldn't find a chat called \(name) in \(app). Try saying the name the way it's saved."
+        case (.existingDraft(let chat), .uzbek): return "\(chat) chatida yuborilmagan matn bor, unga tegmadim."
+        case (.existingDraft(let chat), .russian): return "В чате \(chat) уже есть неотправленный текст, я его не трогал."
+        case (.existingDraft(let chat), _): return "There's already unsent text in the chat with \(chat), so I left it alone."
+        case (.notInstalled, _): return "\(app) isn't installed on this Mac."
+        case (.noPermission, _): return "I need Accessibility permission to type messages for you."
+        case (.chatDidNotOpen(let chat), _): return "I found \(chat) but the chat didn't open. Please open it and ask me again."
+        default: return "I couldn't get \(app) ready to type the message."
+        }
+    }
+
     static func typedAskToSend(for request: String) -> String {
         switch SpokenLanguage.detect(request) {
         case .uzbek: "Xabarni yozdim. Yuboraymi?"
@@ -1063,9 +1202,12 @@ enum CompanionPhrases {
 
     static func isAffirmative(_ text: String) -> Bool {
         let normalized = StringNormalizer.normalize(text)
-        let words: Set<String> = ["yes", "yeah", "yep", "sure", "ok", "okay", "do it", "go ahead", "please do",
+        let words: Set<String> = ["yes", "yeah", "yep", "sure", "ok", "okay", "do it", "go ahead", "please do", "send it",
                                   "ha", "xa", "xo'p", "xop", "albatta", "mayli", "qil", "bajar", "da", "давай", "да"]
-        return words.contains(normalized) || words.contains(where: { normalized.hasPrefix($0 + " ") })
+        // "Send" alone is a yes; "send a message to Bobur" is a new request.
+        let alone: Set<String> = ["send", "yubor", "yuboring", "yuborgin", "yuboraver", "jo'nat", "jonat", "отправь", "отправляй"]
+        let polite = normalized.replacingOccurrences(of: #"\s+(please|iltimos|пожалуйста)$"#, with: "", options: .regularExpression)
+        return words.contains(normalized) || alone.contains(polite) || words.contains(where: { normalized.hasPrefix($0 + " ") })
     }
 
     static func isNegative(_ text: String) -> Bool {

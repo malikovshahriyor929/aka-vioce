@@ -240,6 +240,7 @@ struct CompanionSettingsView: View {
                 Toggle("Let the companion click, type, and open things when asked", isOn: $settings.companionAllowsActions)
                 Toggle("Speak replies out loud", isOn: $settings.spokenRepliesEnabled)
                 Toggle("Show the cursor buddy", isOn: $settings.cursorAssistantEnabled)
+                BuddyColorPicker(selection: $settings.buddyColor)
                 Toggle("Safety mode (never press send, buy, delete, sign-out buttons)", isOn: $settings.safetyModeEnabled)
             }
 
@@ -454,6 +455,37 @@ struct CompanionSettingsView: View {
                 Text("Granted")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// Swatches for the cursor buddy's colour (also used by the notch).
+private struct BuddyColorPicker: View {
+    @Binding var selection: String
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("Buddy colour")
+            Spacer()
+            ForEach(BuddyColor.allCases) { option in
+                Button {
+                    selection = option.rawValue
+                } label: {
+                    ClickyTriangle()
+                        .fill(option.color)
+                        .frame(width: 14, height: 14)
+                        .rotationEffect(.degrees(-35))
+                        .frame(width: 26, height: 26)
+                        .background(
+                            Circle().fill(option.color.opacity(selection == option.rawValue ? 0.22 : 0.08))
+                        )
+                        .overlay(
+                            Circle().stroke(option.color, lineWidth: selection == option.rawValue ? 1.5 : 0)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(option.title)
             }
         }
     }

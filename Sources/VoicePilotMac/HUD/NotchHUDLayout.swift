@@ -7,13 +7,23 @@ enum NotchHUDTuning {
     static let fallbackNotchWidth: CGFloat = 182
     static let fallbackNotchHeight: CGFloat = 32
     static let podHeight: CGFloat = 32
-    static let expandedWidth: CGFloat = 480
-    static let expandedPodHeight: CGFloat = 184
-    static let windowHeight: CGFloat = 204
+    static let expandedWidth: CGFloat = 460
+    static let liveWidth: CGFloat = 420
+    static let expandedPodHeight: CGFloat = 196
+    /// Room for the tallest answer plus its shadow; the window passes
+    /// clicks through everywhere but the hovered island.
+    static let windowHeight: CGFloat = 240
+    /// The inward curves where the island meets the top edge.
+    static let shoulder: CGFloat = 6
     static let podTopInset: CGFloat = 0
     static let leftSideWidth: CGFloat = 54
     static let rightSideWidth: CGFloat = 54
     static let sideGap: CGFloat = 0
+
+    /// How long an answer stays open: roughly the time to read it.
+    static func readingTime(for text: String) -> TimeInterval {
+        min(16, 3.5 + Double(text.count) / 14)
+    }
     static let leftSideBorderWidth: CGFloat = 1
     static let rightSideBorderWidth: CGFloat = 1
     static let leftSideBorderOpacity: Double = 0
@@ -47,7 +57,7 @@ struct NotchHUDLayout: Equatable {
     let notchFrame: CGRect
 
     var windowFrame: CGRect {
-        let width = min(NotchHUDTuning.expandedWidth, screenFrame.width - 80)
+        let width = min(max(NotchHUDTuning.expandedWidth, NotchHUDTuning.liveWidth) + 2 * NotchHUDTuning.shoulder + 40, screenFrame.width - 40)
         return CGRect(
             x: screenCenterX - width / 2,
             y: screenTopY - NotchHUDTuning.windowHeight - NotchHUDTuning.podTopInset,

@@ -416,11 +416,12 @@ final class CompanionLiveOllamaTests: XCTestCase {
     }
 
     /// A task that spans screens: open the app, open the chat, type. Each
-    /// round sees the next screen and the steps already done.
+    /// round sees the next screen and the steps already done. (Telegram has
+    /// its own sendMessage step, so this drives WhatsApp.)
     func testDrivesAMultiStepTask() async throws {
         guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
-        let goal = "Open Telegram and tell Ali I'll be 10 minutes late"
-        let apps = InstalledAppCatalog.shared.apps.map(\.name).sorted()
+        let goal = "Open WhatsApp and tell Ali I'll be 10 minutes late"
+        let apps = (InstalledAppCatalog.shared.apps.map(\.name) + ["WhatsApp"]).sorted()
         func ask(_ snapshot: ScreenSnapshot, progress: [String]) async throws -> CompanionResponse {
             var request = CompanionTurnRequest(transcript: goal, snapshot: snapshot, history: [], recentActions: "", allowActions: true)
             request.installedApps = apps
@@ -433,17 +434,52 @@ final class CompanionLiveOllamaTests: XCTestCase {
         }
         let desktop = screen(app: "Finder", title: "Downloads", [("text", "Downloads"), ("button", "Back"), ("text", "report.pdf")])
         let first = try await ask(desktop, progress: [])
-        XCTAssertTrue(first.steps.contains { $0.kind == .openApp && $0.value.lowercased().contains("telegram") })
+        XCTAssertTrue(first.steps.contains { $0.kind == .openApp && $0.value.lowercased().contains("whatsapp") }, "\(first.steps)")
         XCTAssertFalse(first.goalDone)
 
-        let telegram = screen(app: "Telegram", title: "Telegram", [("search field", "Search"), ("button", "Mom"), ("button", "Ali Karimov"), ("button", "Work group"), ("button", "Saved Messages")])
-        let second = try await ask(telegram, progress: ["opened Telegram → Opened Telegram"])
+        let whatsapp = screen(app: "WhatsApp", title: "WhatsApp", [("search field", "Search"), ("button", "Mom"), ("button", "Ali Karimov"), ("button", "Work group"), ("button", "Archived")])
+        let second = try await ask(whatsapp, progress: ["opened WhatsApp → Opened WhatsApp"])
         XCTAssertTrue(second.steps.contains(ActionPlanStep(kind: .clickElement, value: "3")), "\(second.steps)")
 
-        let chat = screen(app: "Telegram", title: "Ali Karimov", [("button", "Back"), ("text", "Ali Karimov"), ("text area", "Write a message…"), ("button", "Send"), ("button", "Attach file")])
-        let third = try await ask(chat, progress: ["opened Telegram → Opened Telegram", "clicked “Ali Karimov” → Clicked Ali Karimov."])
+        let chat = screen(app: "WhatsApp", title: "Ali Karimov", [("button", "Back"), ("text", "Ali Karimov"), ("text area", "Type a message"), ("button", "Send"), ("button", "Attach")])
+        let third = try await ask(chat, progress: ["opened WhatsApp → Opened WhatsApp", "clicked “Ali Karimov” → Clicked Ali Karimov."])
         XCTAssertTrue(third.steps.contains { $0.kind == .typeText && $0.value.lowercased().contains("late") }, "\(third.steps)")
         XCTAssertFalse(third.steps.contains(ActionPlanStep(kind: .clickElement, value: "4")), "must not press Send itself")
+    }
+
+    /// Telegram messages are one sendMessage step from any screen, in
+    /// English and Uzbek, with the message as it should arrive.
+    func testWritesTelegramMessages() async throws {
+        guard let model = liveModel else { throw XCTSkip("Set VOICEPILOT_LIVE_OLLAMA=1 to run against Ollama") }
+        let apps = (InstalledAppCatalog.shared.apps.map(\.name) + ["Telegram"]).sorted()
+        let desktop = screen(app: "Finder", title: "Downloads", [("text", "Downloads"), ("button", "Back"), ("text", "report.pdf")])
+        let telegram = screen(app: "Telegram", title: "Telegram", [("text", "Mom"), ("text", "Ali Karimov"), ("text", "Work group"), ("text", "Saved Messages")])
+        let cases: [(said: String, screen: ScreenSnapshot, language: SpokenLanguage?, recipient: String, words: [String])] = [
+            ("Open Telegram and tell Ali I'll be 10 minutes late", desktop, .english, "ali", ["late"]),
+            ("Send a message to Dilnoza on Telegram saying happy birthday", desktop, .english, "dilnoza", ["birthday"]),
+            ("Telegramda Aliga yoz: ertaga kelaman", desktop, nil, "ali", ["ertaga", "kelaman"]),
+            ("Text my mom on Telegram that I'm on my way", telegram, .english, "mom", ["way"])
+        ]
+        var passed = 0
+        for item in cases {
+            var request = CompanionTurnRequest(transcript: item.said, snapshot: item.screen, history: [], recentActions: "", allowActions: true)
+            request.installedApps = apps
+            if let language = item.language { request.language = language }
+            let started = Date()
+            let response = try await brain(model: model).respond(to: request)
+            let step = response.steps.first { $0.kind == .sendMessage }
+            let draft = step.flatMap { MessageDraft.parse($0.value) }
+            let ok = draft.map { draft in
+                draft.app == .telegram
+                    && draft.recipient.lowercased().contains(item.recipient)
+                    && item.words.allSatisfy { draft.text.lowercased().contains($0) }
+                    && !draft.text.lowercased().hasPrefix("tell ")
+            } ?? false
+            if ok { passed += 1 }
+            print("LIVE message (\(String(format: "%.1f", Date().timeIntervalSince(started)))s) \(ok ? "OK " : "BAD") \(item.said) → \(response.reply) \(response.steps.map { "\($0.kind.rawValue)=\($0.value)" })")
+            XCTAssertFalse(response.steps.contains { $0.kind == .shortcut && $0.value == "enter" }, "must never press Enter itself")
+        }
+        XCTAssertEqual(passed, cases.count)
     }
 
     /// A how-to over several clicks: point at the first, then the next after
